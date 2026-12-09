@@ -49,15 +49,23 @@ func FuzzNewKeysNoPanic(f *testing.F) {
 	plonkFRIPK, plonkFRIVK, err := plonkFRIB.Setup(plonkFRICS)
 	require.NoError(f, err)
 
+	hyperPlonkB, err := backend.NewProofSystemBackend("hyperplonk", ecc.BN254)
+	require.NoError(f, err)
+	hyperPlonkPK, hyperPlonkVK, err := hyperPlonkB.Setup(plonkFRICS)
+	require.NoError(f, err)
+
 	seeds := [][]byte{
 		groth16PK, groth16VK,
 		plonkPK, plonkVK,
 		plonkFRIPK, plonkFRIVK,
+		hyperPlonkPK, hyperPlonkVK,
 		{},
 		groth16PK[:len(groth16PK)/2],
 		plonkVK[:len(plonkVK)/2],
 		plonkFRIVK[:len(plonkFRIVK)/2],
 		plonkFRIPK[:len(plonkFRIPK)/2],
+		hyperPlonkVK[:len(hyperPlonkVK)/2],
+		hyperPlonkPK[:len(hyperPlonkPK)/2],
 		[]byte("garbage"),
 		make([]byte, 64),
 	}
@@ -65,6 +73,7 @@ func FuzzNewKeysNoPanic(f *testing.F) {
 		f.Add(s, "groth16")
 		f.Add(s, "plonk")
 		f.Add(s, "plonkfri")
+		f.Add(s, "hyperplonk")
 	}
 
 	f.Fuzz(func(t *testing.T, raw []byte, system string) {
@@ -76,6 +85,8 @@ func FuzzNewKeysNoPanic(f *testing.F) {
 			b = plonkB
 		case "plonkfri":
 			b = plonkFRIB
+		case "hyperplonk":
+			b = hyperPlonkB
 		default:
 			t.Skip("unsupported system")
 		}

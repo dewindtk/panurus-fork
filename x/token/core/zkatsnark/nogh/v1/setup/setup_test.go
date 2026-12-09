@@ -252,7 +252,7 @@ func TestPedersenGeneratorCoordsFromDLog(t *testing.T) {
 
 // TestCompileMigrationCircuit_RejectsBN254AndPlonkFRI checks that the
 // migration circuit is only compiled over the BLS12-381 scalar field, and not
-// with plonkfri.
+// with plonkfri or hyperplonk.
 func TestCompileMigrationCircuit_RejectsBN254AndPlonkFRI(t *testing.T) {
 	p := pp.DefaultPublicParams()
 	p.Curve = ecc.BN254
@@ -261,6 +261,11 @@ func TestCompileMigrationCircuit_RejectsBN254AndPlonkFRI(t *testing.T) {
 
 	p = pp.DefaultPublicParams()
 	p.ProofSystem = "plonkfri"
+	_, err = setup.CompileMigrationCircuit(p, dummyGens())
+	require.Error(t, err)
+
+	p = pp.DefaultPublicParams()
+	p.ProofSystem = "hyperplonk"
 	_, err = setup.CompileMigrationCircuit(p, dummyGens())
 	require.Error(t, err)
 
@@ -366,6 +371,43 @@ func TestSetupAll_PlonkFRI_PopulatesKeys(t *testing.T) {
 func TestSetupAll_PlonkFRI_UnsupportedCurve_Error(t *testing.T) {
 	p := pp.DefaultPublicParams()
 	p.ProofSystem = "plonkfri"
+	p.Curve = ecc.BLS12_381
+	_, err := setup.SetupAll(p)
+	require.Error(t, err)
+}
+
+// ── HyperPlonk compile/setup tests ──────────────────────────────────────────
+
+func hyperPlonkPP() *pp.PublicParams {
+	p := pp.DefaultPublicParams()
+	p.ProofSystem = "hyperplonk"
+	p.Curve = ecc.BN254
+
+	return p
+}
+
+func TestCompileCircuits_HyperPlonk_Success(t *testing.T) {
+	spend, err := setup.CompileSpendCircuit(hyperPlonkPP())
+	require.NoError(t, err)
+	require.Positive(t, spend.GetNbConstraints(), "HyperPlonk SpendCircuit must have constraints")
+
+	output, err := setup.CompileOutputCircuit(hyperPlonkPP())
+	require.NoError(t, err)
+	require.Positive(t, output.GetNbConstraints(), "HyperPlonk OutputCircuit must have constraints")
+}
+
+func TestSetupAll_HyperPlonk_PopulatesKeys(t *testing.T) {
+	p, err := setup.SetupAll(hyperPlonkPP())
+	require.NoError(t, err)
+	require.NotEmpty(t, p.PKSpend, "HyperPlonk PKSpend must be populated")
+	require.NotEmpty(t, p.VKSpend, "HyperPlonk VKSpend must be populated")
+	require.NotEmpty(t, p.PKOutput, "HyperPlonk PKOutput must be populated")
+	require.NotEmpty(t, p.VKOutput, "HyperPlonk VKOutput must be populated")
+}
+
+func TestSetupAll_HyperPlonk_UnsupportedCurve_Error(t *testing.T) {
+	p := pp.DefaultPublicParams()
+	p.ProofSystem = "hyperplonk"
 	p.Curve = ecc.BLS12_381
 	_, err := setup.SetupAll(p)
 	require.Error(t, err)

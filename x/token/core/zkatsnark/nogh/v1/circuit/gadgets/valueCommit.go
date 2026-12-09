@@ -71,7 +71,7 @@ func ValueCommitCircuit(
 	// plus an Add. This is deliberate: ScalarMul uses the FakeGLV method, whose
 	// scalar-decomposition check is an emulated-field multiplication, and that
 	// calls api.Commit (a BSB22 commitment). Circuits with commitments cannot be
-	// proven by plonkfri, and the single call is also cheaper (~9.7k constraints
+	// proven by plonkfri or hyperplonk, and the single call is also cheaper (~9.7k constraints
 	// against ~14k for two ScalarMul calls on BN254).
 	//
 	// The default (complete) path is used, not WithIncompleteArithmetic, so zero

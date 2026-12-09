@@ -51,7 +51,7 @@ type GeneratorArgs struct {
 	Issuers []string
 	// Auditors is the list of auditor MSP directories containing the corresponding auditor certificate
 	Auditors []string
-	// ProofSystem is one of groth16, plonk, plonkfri. Empty means groth16.
+	// ProofSystem is one of groth16, plonk, plonkfri, hyperplonk. Empty means groth16.
 	ProofSystem string
 	// Curve is the SNARK curve, bn254 or bls12_381. Empty means bls12_381.
 	Curve string
@@ -97,7 +97,7 @@ func Cmd() *cobra.Command {
 	flags.StringSliceVarP(&genArgs.Issuers, "issuers", "s", nil, "list of issuer MSP directories containing the corresponding issuer certificate")
 	flags.StringSliceVarP(&genArgs.IdemixMSPDirs, "idemix", "i", nil, "list of idemix msp dirs (at least one; earlier entries are preferred by wallets)")
 	flags.StringSliceVarP(&genArgs.LazerMSPDirs, "lazer", "l", nil, "list of lazer issuer dirs (optional; each holds msp/IssuerPublicKey; earlier entries are preferred by wallets)")
-	flags.StringVarP(&genArgs.ProofSystem, "proof-system", "p", DefaultProofSystem, "proof system: groth16, plonk or plonkfri (plonkfri supports only bn254)")
+	flags.StringVarP(&genArgs.ProofSystem, "proof-system", "p", DefaultProofSystem, "proof system: groth16, plonk, plonkfri or hyperplonk (plonkfri and hyperplonk support only bn254)")
 	flags.StringVarP(&genArgs.Curve, "curve", "c", DefaultCurve, "SNARK curve: bn254 or bls12_381")
 	flags.Uint64VarP(&genArgs.MaxBits, "bits", "b", 64, "maximum bit length of a token value (1..64); changing it changes the circuits")
 	flags.Uint64VarP(&genArgs.Precision, "precision", "", 0, "token quantity precision; 0 means equal to --bits; must not exceed --bits")

@@ -70,7 +70,7 @@ func TestGen(t *testing.T) {
 	ipk, err := os.ReadFile(filepath.Join(idemixDir, "msp", "IssuerPublicKey"))
 	require.NoError(t, err)
 
-	for _, ps := range []string{"groth16", "plonk", "plonkfri"} {
+	for _, ps := range []string{"groth16", "plonk", "plonkfri", "hyperplonk"} {
 		t.Run("success_"+ps, func(t *testing.T) {
 			out := t.TempDir()
 			args := fastArgs(out)
@@ -151,6 +151,7 @@ func TestGen(t *testing.T) {
 		{"unsupported_curve", func(a *GeneratorArgs) { a.Curve = "bls12_377" }, "unsupported curve"},
 		{"invalid_proof_system", func(a *GeneratorArgs) { a.ProofSystem = "foo" }, "unsupported proof system"},
 		{"plonkfri_bls12_381", func(a *GeneratorArgs) { a.ProofSystem = "plonkfri"; a.Curve = "bls12_381" }, "supports only Curve"},
+		{"hyperplonk_bls12_381", func(a *GeneratorArgs) { a.ProofSystem = "hyperplonk"; a.Curve = "bls12_381" }, "supports only Curve"},
 		{"zero_bits", func(a *GeneratorArgs) { a.MaxBits = 0 }, "invalid bits"},
 		{"too_many_bits", func(a *GeneratorArgs) { a.MaxBits = 65 }, "invalid bits"},
 		{"precision_exceeds_bits", func(a *GeneratorArgs) { a.Precision = 9 }, "must not exceed MaxBits"},

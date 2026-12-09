@@ -1124,9 +1124,9 @@ func auditorEndorse(signer *Signer, tokenRequest *driver.TokenRequest, txID stri
 
 // resourceLimitsFor returns the validator resource limits for the fixtures of
 // configuration. The defaults are sized for compact proofs (groth16/plonk are
-// well under 1 KiB); a plonkfri proof is roughly 840 KiB and a transfer carries
-// one per input and output, so its fixtures need larger request, action and
-// proof limits.
+// well under 1 KiB); a plonkfri proof is roughly 840 KiB and a hyperplonk proof
+// roughly 1000 KiB (bn254, 2^14 rows), and a transfer carries one per input and
+// output, so their fixtures need larger request, action and proof limits.
 func resourceLimitsFor(configuration *SetupConfiguration) putils.ResourceLimits {
 	l := ResourceLimitsFor(configuration.ProofSystem)
 	if len(configuration.PP.LazerIssuerPublicKeys) != 0 {
@@ -1150,7 +1150,7 @@ const (
 // frozen fixtures validate them under the same limits they were built with.
 func ResourceLimitsFor(proofSystem string) putils.ResourceLimits {
 	var l putils.ResourceLimits
-	if proofSystem == "plonkfri" {
+	if proofSystem == "plonkfri" || proofSystem == "hyperplonk" {
 		l.MaxRequestBytes = 16 << 20
 		l.MaxActionBytes = 16 << 20
 		l.MaxProofBytes = 4 << 20

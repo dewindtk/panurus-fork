@@ -20,9 +20,10 @@ import (
 
 // Supported proof system identifiers, as stored in pp.PublicParams.ProofSystem.
 const (
-	ProofSystemGroth16  = "groth16"
-	ProofSystemPlonk    = "plonk"
-	ProofSystemPlonkFRI = "plonkfri"
+	ProofSystemGroth16    = "groth16"
+	ProofSystemPlonk      = "plonk"
+	ProofSystemPlonkFRI   = "plonkfri"
+	ProofSystemHyperPlonk = "hyperplonk"
 )
 
 // GenerateOptions configures GeneratePublicParams. Zero values fall back to
@@ -30,7 +31,7 @@ const (
 type GenerateOptions struct {
 	// Version is the scheme version of the public parameters. Zero means 1.
 	Version driver.TokenDriverVersion
-	// ProofSystem is one of groth16, plonk, plonkfri. Empty means params.DefaultProofSystem.
+	// ProofSystem is one of groth16, plonk, plonkfri, hyperplonk. Empty means params.DefaultProofSystem.
 	ProofSystem string
 	// Curve is the outer SNARK curve (BN254 or BLS12-381). ecc.UNKNOWN means params.DefaultCurve.
 	Curve ecc.ID
@@ -59,7 +60,7 @@ type GenerateOptions struct {
 //
 // SetupAll is a single-party setup: for groth16 the per-circuit toxic waste
 // is known to the process running it, and plonk uses an unsafe (test) KZG
-// SRS. plonkfri is transparent and needs no trusted setup.
+// SRS. plonkfri and hyperplonk are transparent and need no trusted setup.
 func GeneratePublicParams(opts GenerateOptions) (*pp.PublicParams, error) {
 	p := pp.DefaultPublicParams()
 	if opts.Version != 0 {
@@ -113,14 +114,14 @@ func GeneratePublicParams(opts GenerateOptions) (*pp.PublicParams, error) {
 }
 
 // ParseProofSystem normalizes and validates a proof system name
-// (groth16, plonk or plonkfri, case-insensitive).
+// (groth16, plonk, plonkfri or hyperplonk, case-insensitive).
 func ParseProofSystem(s string) (string, error) {
 	ps := strings.ToLower(strings.TrimSpace(s))
 	switch ps {
-	case ProofSystemGroth16, ProofSystemPlonk, ProofSystemPlonkFRI:
+	case ProofSystemGroth16, ProofSystemPlonk, ProofSystemPlonkFRI, ProofSystemHyperPlonk:
 		return ps, nil
 	default:
-		return "", errors.Errorf("setup: unsupported proof system [%s], expected one of groth16, plonk, plonkfri", s)
+		return "", errors.Errorf("setup: unsupported proof system [%s], expected one of groth16, plonk, plonkfri, hyperplonk", s)
 	}
 }
 

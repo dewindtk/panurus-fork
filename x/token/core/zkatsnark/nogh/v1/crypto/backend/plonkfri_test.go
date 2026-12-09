@@ -246,11 +246,12 @@ func TestTrailingBytesRejected(t *testing.T) {
 	cases := []struct {
 		system string
 		curve  ecc.ID
-		sparse bool // scs (plonk, plonkfri) vs r1cs (groth16)
+		sparse bool // scs (plonk, plonkfri, hyperplonk) vs r1cs (groth16)
 	}{
 		{"groth16", ecc.BN254, false},
 		{"plonk", ecc.BN254, true},
 		{"plonkfri", ecc.BN254, true},
+		{"hyperplonk", ecc.BN254, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.system, func(t *testing.T) {

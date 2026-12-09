@@ -92,12 +92,12 @@ func curveGenerators(curve ecc.ID) (generatorCoords, error) {
 }
 
 // csBuilder returns the appropriate constraint system builder for the
-// given proof system: r1cs.NewBuilder for groth16, scs.NewBuilder for plonk and plonkfri.
+// given proof system: r1cs.NewBuilder for groth16, scs.NewBuilder for plonk, plonkfri and hyperplonk.
 func csBuilder(proofSystem string) (frontend.NewBuilder, error) {
 	switch proofSystem {
 	case "groth16":
 		return r1cs.NewBuilder, nil
-	case "plonk", "plonkfri":
+	case "plonk", "plonkfri", "hyperplonk":
 		return scs.NewBuilder, nil
 	default:
 		return nil, errors.Errorf("setup: unsupported proof system %q", proofSystem)
@@ -257,7 +257,8 @@ func MigrationGenerators(p *pp.PublicParams) (PedersenGeneratorCoords, error) {
 //
 // The migration circuit opens BLS12-381 G1 commitments with BLS12-381 scalars,
 // so it is only sound over the BLS12-381 scalar field: any other curve is
-// refused, as is plonkfri, which the zkatsnark driver supports only on BN254.
+// refused, as are plonkfri and hyperplonk, which the zkatsnark driver
+// supports only on BN254.
 //
 // The Pedersen generators are compile-time constants baked into the
 // constraint system. Two calls with different generators produce different
