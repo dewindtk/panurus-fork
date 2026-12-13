@@ -34,49 +34,92 @@ import (
 	"github.com/LFDT-Panurus/panurus-labs/x/token/core/zkatsnark/nogh/v1/crypto/internal/hyperplonk/internal/sumcheck"
 )
 
-// Affine is the map t ↦ C + Σᵢ T[i]·t[i].
+// Affine is the map t ↦ C + Σ_k Coef[k]·t[Idx[k]] on F^N.
+//
+// It is stored sparsely: a map built by the verifier depends on few pad
+// coordinates (one per masked message it combines), while N = τ is several
+// hundred. Idx is strictly increasing; a coefficient may be zero after a
+// cancellation. Operations never modify their operands, so maps may share
+// their slices.
 type Affine struct {
-	C fr.Element
-	T []fr.Element
+	C    fr.Element
+	N    int
+	Idx  []int
+	Coef []fr.Element
+}
+
+// Size is the dimension N of the pad the map is defined on.
+func (a Affine) Size() int { return a.N }
+
+// linear2 returns x·a + y·b, merging the two sorted index lists.
+func linear2(x fr.Element, a Affine, y fr.Element, b Affine) Affine {
+	r := Affine{N: a.N, Idx: make([]int, 0, len(a.Idx)+len(b.Idx)), Coef: make([]fr.Element, 0, len(a.Idx)+len(b.Idx))}
+	var u, v fr.Element
+	u.Mul(&a.C, &x)
+	v.Mul(&b.C, &y)
+	r.C.Add(&u, &v)
+	i, j := 0, 0
+	for i < len(a.Idx) || j < len(b.Idx) {
+		switch {
+		case j == len(b.Idx) || (i < len(a.Idx) && a.Idx[i] < b.Idx[j]):
+			u.Mul(&a.Coef[i], &x)
+			r.Idx, r.Coef = append(r.Idx, a.Idx[i]), append(r.Coef, u)
+			i++
+		case i == len(a.Idx) || b.Idx[j] < a.Idx[i]:
+			v.Mul(&b.Coef[j], &y)
+			r.Idx, r.Coef = append(r.Idx, b.Idx[j]), append(r.Coef, v)
+			j++
+		default:
+			u.Mul(&a.Coef[i], &x)
+			v.Mul(&b.Coef[j], &y)
+			u.Add(&u, &v)
+			r.Idx, r.Coef = append(r.Idx, a.Idx[i]), append(r.Coef, u)
+			i++
+			j++
+		}
+	}
+
+	return r
+}
+
+var one, minusOne = func() (o, m fr.Element) {
+	o.SetOne()
+	m.Neg(&o)
+
+	return
+}()
+
+// ForEach calls f for every pad coordinate i with a non-zero coefficient c,
+// in increasing order of i.
+func (a Affine) ForEach(f func(i int, c fr.Element)) {
+	for k, i := range a.Idx {
+		if !a.Coef[k].IsZero() {
+			f(i, a.Coef[k])
+		}
+	}
 }
 
 // Constant returns the constant map c on F^size.
 func Constant(c fr.Element, size int) Affine {
-	return Affine{C: c, T: make([]fr.Element, size)}
+	return Affine{C: c, N: size}
 }
 
 func (a Affine) clone() Affine {
-	return Affine{C: a.C, T: append([]fr.Element(nil), a.T...)}
+	return Affine{C: a.C, N: a.N, Idx: append([]int(nil), a.Idx...), Coef: append([]fr.Element(nil), a.Coef...)}
 }
 
 // Add returns a + b.
-func (a Affine) Add(b Affine) Affine {
-	r := a.clone()
-	r.C.Add(&r.C, &b.C)
-	for i := range r.T {
-		r.T[i].Add(&r.T[i], &b.T[i])
-	}
-
-	return r
-}
+func (a Affine) Add(b Affine) Affine { return linear2(one, a, one, b) }
 
 // Sub returns a − b.
-func (a Affine) Sub(b Affine) Affine {
-	r := a.clone()
-	r.C.Sub(&r.C, &b.C)
-	for i := range r.T {
-		r.T[i].Sub(&r.T[i], &b.T[i])
-	}
-
-	return r
-}
+func (a Affine) Sub(b Affine) Affine { return linear2(one, a, minusOne, b) }
 
 // Scale returns s·a.
 func (a Affine) Scale(s fr.Element) Affine {
-	r := a.clone()
-	r.C.Mul(&r.C, &s)
-	for i := range r.T {
-		r.T[i].Mul(&r.T[i], &s)
+	r := Affine{N: a.N, Idx: a.Idx, Coef: make([]fr.Element, len(a.Coef))}
+	r.C.Mul(&a.C, &s)
+	for k := range a.Coef {
+		r.Coef[k].Mul(&a.Coef[k], &s)
 	}
 
 	return r
@@ -84,26 +127,17 @@ func (a Affine) Scale(s fr.Element) Affine {
 
 // AddConst returns a + c.
 func (a Affine) AddConst(c fr.Element) Affine {
-	r := a.clone()
-	r.C.Add(&r.C, &c)
+	r := a
+	r.C.Add(&a.C, &c)
 
 	return r
 }
 
-// Combination returns Σ_j l[j]·maps[j] on F^size, accumulated in one
-// coefficient vector instead of allocating per term.
+// Combination returns Σ_j l[j]·maps[j] on F^size.
 func Combination(size int, l []fr.Element, maps []Affine) Affine {
 	r := Constant(fr.Element{}, size)
-	var x fr.Element
 	for j := range maps {
-		x.Mul(&maps[j].C, &l[j])
-		r.C.Add(&r.C, &x)
-		for i := range maps[j].T {
-			if !maps[j].T[i].IsZero() {
-				x.Mul(&maps[j].T[i], &l[j])
-				r.T[i].Add(&r.T[i], &x)
-			}
-		}
+		r = linear2(one, r, l[j], maps[j])
 	}
 
 	return r
@@ -113,11 +147,9 @@ func Combination(size int, l []fr.Element, maps []Affine) Affine {
 func (a Affine) Eval(t []fr.Element) fr.Element {
 	res := a.C
 	var x fr.Element
-	for i := range a.T {
-		if !a.T[i].IsZero() {
-			x.Mul(&a.T[i], &t[i])
-			res.Add(&res, &x)
-		}
+	for k, i := range a.Idx {
+		x.Mul(&a.Coef[k], &t[i])
+		res.Add(&res, &x)
 	}
 
 	return res
@@ -178,8 +210,7 @@ func (tp *Tape) Unmask(masked fr.Element) Affine {
 	a := Constant(masked, tp.size)
 	i := tp.index()
 	if tp.err == nil {
-		a.T[i].SetOne()
-		a.T[i].Neg(&a.T[i])
+		a.Idx, a.Coef = []int{i}, []fr.Element{minusOne}
 	}
 
 	return a
@@ -191,7 +222,7 @@ func (tp *Tape) Fresh() Affine {
 	a := Constant(fr.Element{}, tp.size)
 	i := tp.index()
 	if tp.err == nil {
-		a.T[i].SetOne()
+		a.Idx, a.Coef = []int{i}, []fr.Element{one}
 	}
 
 	return a
@@ -217,26 +248,7 @@ type Constraints struct {
 // nodes first, first+1, …, first+count−1: s(x) = Σ_j L_j(x)·s(first+j) for
 // every polynomial s of degree < count.
 func lagrange(first, count int, x fr.Element) []fr.Element {
-	out := make([]fr.Element, count)
-	var num, den, tmp fr.Element
-	for j := range count {
-		num.SetOne()
-		den.SetOne()
-		for k := range count {
-			if k == j {
-				continue
-			}
-			tmp.SetInt64(int64(first + k))
-			tmp.Sub(&x, &tmp)
-			num.Mul(&num, &tmp)
-			tmp.SetInt64(int64(j - k))
-			den.Mul(&den, &tmp)
-		}
-		den.Inverse(&den)
-		out[j].Mul(&num, &den)
-	}
-
-	return out
+	return sumcheck.Lagrange(first, count, x)
 }
 
 // ProveRounds is sumcheck.ProveRounds with masked messages: in each round the
@@ -272,9 +284,9 @@ func ProveRounds(tr sumcheck.Challenger, tape *Tape, tables []polynomial.MultiLi
 //
 //	L₀·claim + (L₁ − L₀)·ĝ(1) + Σ_{j≥2} L_j·ĝ(j).
 //
-// Each ĝ(j) has one non-zero coefficient, so the claim is updated in place:
-// one scaling of its coefficient vector and degree single-coordinate updates
-// per round, with no Affine allocated. The claim passed in is not modified.
+// Each ĝ(j) has one non-zero coefficient, on a coordinate not used before, so
+// the claim is updated in place: one scaling of its coefficients and degree
+// appended terms per round. The claim passed in is not modified.
 func VerifyRounds(tr sumcheck.Challenger, tape *Tape, claim Affine, degree int, rounds [][]fr.Element) ([]fr.Element, Affine, error) {
 	point := make([]fr.Element, len(rounds))
 	claim = claim.clone()
@@ -294,20 +306,22 @@ func VerifyRounds(tr sumcheck.Challenger, tape *Tape, claim Affine, degree int, 
 			continue
 		}
 		claim.C.Mul(&claim.C, &l[0])
-		for k := range claim.T {
-			if !claim.T[k].IsZero() {
-				claim.T[k].Mul(&claim.T[k], &l[0])
-			}
+		for k := range claim.Coef {
+			claim.Coef[k].Mul(&claim.Coef[k], &l[0])
 		}
 		for j := 1; j <= degree; j++ {
 			coef = l[j]
 			if j == 1 {
 				coef.Sub(&coef, &l[0])
 			}
-			// coef·ĝ(j) = coef·m̄_j − coef·t_{i_j}
+			// coef·ĝ(j) = coef·m̄_j − coef·t_{i_j}; the tape hands out
+			// increasing indices, so i_j is new and larger than every
+			// index of the claim, and appending keeps Idx sorted
 			x.Mul(&coef, &masked[j-1])
 			claim.C.Add(&claim.C, &x)
-			claim.T[idx[j]].Sub(&claim.T[idx[j]], &coef)
+			coef.Neg(&coef)
+			claim.Idx = append(claim.Idx, idx[j])
+			claim.Coef = append(claim.Coef, coef)
 		}
 	}
 	if tape.Err() != nil {

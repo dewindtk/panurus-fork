@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"hash"
 	"math/big"
+	"runtime"
 
 	"github.com/hyperledger-labs/fabric-smart-client/pkg/utils/errors"
 
@@ -184,20 +185,42 @@ type merkleTree struct {
 	levels [][][]byte // levels[0] = leaf hashes, ..., levels[len-1] = [root]
 }
 
-func newMerkleTree(h hash.Hash, leaves [][]byte) merkleTree {
+// merkleGrain is the number of hashes a worker computes per task.
+const merkleGrain = 1024
+
+// newMerkleTree builds the tree. Each level is hashed in parallel, every
+// worker with its own hasher from newHash; the hashes of a level are written
+// into one buffer, so building a tree allocates per level, not per node.
+func newMerkleTree(newHash func() hash.Hash, leaves [][]byte) merkleTree {
 	t := merkleTree{leaves: leaves}
-	level := make([][]byte, len(leaves))
-	for i := range leaves {
-		level[i] = hashOf(h, leaves[i])
+	hashLevel := func(n int, input func(i int) [2][]byte) [][]byte {
+		size := newHash().Size()
+		buf := make([]byte, n*size)
+		level := make([][]byte, n)
+		for i := range level {
+			level[i] = buf[i*size : (i+1)*size : (i+1)*size]
+		}
+		parallelize(n, func(start, end int) {
+			h := newHash()
+			for i := start; i < end; i++ {
+				in := input(i)
+				h.Reset()
+				h.Write(in[0]) // hash.Hash.Write never returns an error
+				if in[1] != nil {
+					h.Write(in[1])
+				}
+				h.Sum(level[i][:0])
+			}
+		}, max(1, min(runtime.NumCPU(), n/merkleGrain)))
+
+		return level
 	}
+	level := hashLevel(len(leaves), func(i int) [2][]byte { return [2][]byte{leaves[i], nil} })
 	t.levels = append(t.levels, level)
 	for len(level) > 1 {
-		next := make([][]byte, len(level)/2)
-		for i := range next {
-			next[i] = hashOf(h, level[2*i], level[2*i+1])
-		}
-		t.levels = append(t.levels, next)
-		level = next
+		prev := level
+		level = hashLevel(len(prev)/2, func(i int) [2][]byte { return [2][]byte{prev[2*i], prev[2*i+1]} })
+		t.levels = append(t.levels, level)
 	}
 
 	return t

@@ -244,30 +244,70 @@ func CheckFinal(g Gate, vals []fr.Element, finalClaim fr.Element) error {
 	return nil
 }
 
-// interpolate returns s(x) for the polynomial s of degree ≤ d with
-// s(t) = evals[t], t = 0..d (Lagrange):
-//
-//	s(x) = Σ_t evals[t] · Π_{j≠t} (x − j) / (t − j)
-//
-// The nodes 0..d are distinct in F because d < char F.
-func interpolate(evals []fr.Element, x fr.Element) fr.Element {
-	d := len(evals) - 1
-	var res, num, den, term, tmp fr.Element
-	for t := 0; t <= d; t++ {
-		num.SetOne()
-		den.SetOne()
-		for j := 0; j <= d; j++ {
-			if j == t {
-				continue
+// lagrangeDen caches, per number of nodes count, the inverses of the
+// Lagrange denominators Π_{k≠j}(j − k), j = 0, …, count−1. They do not
+// depend on the first node, since only differences of nodes occur.
+var lagrangeDen sync.Map // int → []fr.Element
+
+func lagrangeDenominators(count int) []fr.Element {
+	if d, ok := lagrangeDen.Load(count); ok {
+		return d.([]fr.Element)
+	}
+	den := make([]fr.Element, count)
+	var tmp fr.Element
+	for j := range count {
+		den[j].SetOne()
+		for k := range count {
+			if k != j {
+				tmp.SetInt64(int64(j - k))
+				den[j].Mul(&den[j], &tmp)
 			}
-			tmp.SetInt64(int64(j))
-			tmp.Sub(&x, &tmp)
-			num.Mul(&num, &tmp)
-			tmp.SetInt64(int64(t - j))
-			den.Mul(&den, &tmp)
 		}
-		den.Inverse(&den)
-		term.Mul(&evals[t], &num).Mul(&term, &den)
+	}
+	den = fr.BatchInvert(den)
+	d, _ := lagrangeDen.LoadOrStore(count, den)
+
+	return d.([]fr.Element)
+}
+
+// Lagrange returns the coefficients L_j(x) of the interpolation through the
+// nodes first, first+1, …, first+count−1: s(x) = Σ_j L_j(x)·s(first+j) for
+// every polynomial s of degree < count. The numerators Π_{k≠j}(x − node_k)
+// come from prefix and suffix products and the denominators from a cache, so
+// no field inversion is done per call.
+func Lagrange(first, count int, x fr.Element) []fr.Element {
+	out := make([]fr.Element, count)
+	if count == 0 {
+		return out
+	}
+	diff := make([]fr.Element, count) // x − node_k
+	for k := range diff {
+		diff[k].SetInt64(int64(first + k))
+		diff[k].Sub(&x, &diff[k])
+	}
+	// out[j] = Π_{k<j} diff[k] (prefix), then times Π_{k>j} diff[k] (suffix)
+	out[0].SetOne()
+	for j := 1; j < count; j++ {
+		out[j].Mul(&out[j-1], &diff[j-1])
+	}
+	var suffix fr.Element
+	suffix.SetOne()
+	den := lagrangeDenominators(count)
+	for j := count - 1; j >= 0; j-- {
+		out[j].Mul(&out[j], &suffix).Mul(&out[j], &den[j])
+		suffix.Mul(&suffix, &diff[j])
+	}
+
+	return out
+}
+
+// interpolate returns s(x) for the polynomial s of degree < len(evals) with
+// s(j) = evals[j], j = 0, …, len(evals)−1.
+func interpolate(evals []fr.Element, x fr.Element) fr.Element {
+	l := Lagrange(0, len(evals), x)
+	var res, term fr.Element
+	for t := range evals {
+		term.Mul(&evals[t], &l[t])
 		res.Add(&res, &term)
 	}
 

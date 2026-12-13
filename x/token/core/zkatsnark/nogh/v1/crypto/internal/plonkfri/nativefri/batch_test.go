@@ -8,6 +8,7 @@ package nativefri
 import (
 	"bytes"
 	"crypto/sha256"
+	"hash"
 	"math/big"
 	"testing"
 
@@ -316,7 +317,7 @@ func TestPairProofMatchesTree(t *testing.T) {
 	for i := range leaves {
 		leaves[i] = []byte{byte(i), 0xAB}
 	}
-	tree := newMerkleTree(h, leaves)
+	tree := newMerkleTree(sha256.New, leaves)
 	for p := range 8 {
 		if !verifyPair(h, tree.root(), tree.pairProof(p), p, 16) {
 			t.Fatalf("pair %d: valid opening rejected", p)
@@ -400,4 +401,12 @@ func TestMaskCannotCancelFalseClaim(t *testing.T) {
 	if accepted[1] != 0 {
 		t.Fatalf("crafted mask accepted %d/%d times with claims at λ¹…", accepted[1], runs)
 	}
+}
+
+// verifyPair checks a PairOpening of leaves 2p, 2p+1 of a tree with
+// nbLeaves leaves against root.
+func verifyPair(h hash.Hash, root []byte, op PairOpening, p, nbLeaves int) bool {
+	vs := verifyScratch{h: h}
+
+	return vs.verifyPair(root, op, p, nbLeaves)
 }

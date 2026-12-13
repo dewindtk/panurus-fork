@@ -258,39 +258,30 @@ func commit(p Params, salted bool, saltBytes []byte, tables []polynomial.MultiLi
 	}
 	r0 := p.Rounds[0]
 	c := &Committed{tables: tables}
-	var all [][]fr.Element
 	for _, t := range tables {
 		if len(t) != 1<<p.NumVars {
 			return nil, errors.Errorf("whir: table must have 2^%d entries", p.NumVars)
 		}
-		cw := encode(t, r0.LogDomain)
-		c.codewords = append(c.codewords, cw)
-		ls := leaves(cw, r0.Fold)
-		if all == nil {
-			all = ls
-		} else {
-			for i := range all {
-				all[i] = append(all[i], ls[i]...)
-			}
-		}
+		c.codewords = append(c.codewords, encode(t, r0.LogDomain))
 	}
+	nbLeaves := r0.Leaves()
 	if salted {
-		c.salts = make([][]byte, len(all))
+		c.salts = make([][]byte, nbLeaves)
 		buf := saltBytes
 		if buf == nil {
-			buf = make([]byte, SaltSize*len(all))
+			buf = make([]byte, SaltSize*nbLeaves)
 			if err := rnd.Bytes(buf); err != nil {
 				return nil, err
 			}
 		}
-		if len(buf) != SaltSize*len(all) {
+		if len(buf) != SaltSize*nbLeaves {
 			return nil, errors.New("whir: wrong number of salt bytes")
 		}
 		for i := range c.salts {
 			c.salts[i] = buf[i*SaltSize : (i+1)*SaltSize]
 		}
 	}
-	c.tree = newMerkleTree(all, c.salts)
+	c.tree = c.newTree(r0.Fold)
 	c.Root = c.tree.root()
 
 	return c, nil
@@ -299,7 +290,7 @@ func commit(p Params, salted bool, saltBytes []byte, tables []polynomial.MultiLi
 // commitOne commits to a single table in a tree with leaves for folding k.
 func commitOne(table polynomial.MultiLin, r Round) *Committed {
 	c := &Committed{tables: []polynomial.MultiLin{table}, codewords: [][]fr.Element{encode(table, r.LogDomain)}}
-	c.tree = newMerkleTree(leaves(c.codewords[0], r.Fold), nil)
+	c.tree = c.newTree(r.Fold)
 	c.Root = c.tree.root()
 
 	return c
@@ -318,34 +309,211 @@ func (c *Committed) leaf(k, i int) []fr.Element {
 	return out
 }
 
-// Evaluations returns values[j][k] = forms[k] applied to polynomial j, for
-// all committed polynomials j, in commitment order.
-func Evaluations(cs []*Committed, forms []Form) [][]fr.Element {
+// newTree builds the Merkle tree of the commitment, folding k, hashing every
+// leaf straight from the codewords (no leaf-ordered copy of them is made).
+func (c *Committed) newTree(k int) *merkleTree {
+	return newMerkleTreeFrom(len(c.codewords[0])>>k, func(i int) Digest {
+		var salt []byte
+		if c.salts != nil {
+			salt = c.salts[i]
+		}
+
+		return hashCodewordLeaf(c.codewords, k, i, salt)
+	})
+}
+
+// Weights returns the weight table of every form on tables of the given size
+// (nil for a form that only reads table entries), built in parallel. A
+// prover that needs the forms several times (values, mask values, the
+// combined constraint of the opening) builds them once with Weights and
+// passes them to EvaluationsWeighted and OpenBatchWithMaskWeighted.
+func Weights(forms []Form, size int) []polynomial.MultiLin {
+	ws := make([]polynomial.MultiLin, len(forms))
+	par.Range(len(forms), 1, func(start, end int) {
+		for k := start; k < end; k++ {
+			ws[k] = forms[k].weight(size)
+		}
+	})
+
+	return ws
+}
+
+// EvaluationsWeighted is Evaluations with the weight tables ws = Weights(forms, ·).
+func EvaluationsWeighted(cs []*Committed, forms []Form, ws []polynomial.MultiLin) [][]fr.Element {
 	var tables []polynomial.MultiLin
 	for _, c := range cs {
 		tables = append(tables, c.tables...)
 	}
+
+	return evaluations(tables, forms, ws)
+}
+
+func evaluations(tables []polynomial.MultiLin, forms []Form, ws []polynomial.MultiLin) [][]fr.Element {
 	out := make([][]fr.Element, len(tables))
 	for j := range out {
 		out[j] = make([]fr.Element, len(forms))
 	}
-	// one weight table per form, then one inner product per polynomial
+	// one inner product per polynomial and form
 	par.Range(len(forms), 1, func(start, end int) {
 		for k := start; k < end; k++ {
-			if w := forms[k].weight(len(tables[0])); w != nil {
-				for j, t := range tables {
-					out[j][k] = innerProduct(t, w)
-				}
-
-				continue
-			}
 			for j, t := range tables {
-				out[j][k] = forms[k].value(t)
+				if ws[k] != nil {
+					out[j][k] = innerProduct(t, ws[k])
+				} else {
+					out[j][k] = forms[k].value(t)
+				}
 			}
 		}
 	})
 
 	return out
+}
+
+// combineWeights returns W = Σ_k scale[k]·(weight of forms[k]), from the
+// weight tables ws (nil for a form that only reads table entries).
+func combineWeights(size int, forms []Form, ws []polynomial.MultiLin, scale []fr.Element) polynomial.MultiLin {
+	w := make(polynomial.MultiLin, size)
+	par.Range(size, 4096, func(start, end int) {
+		var t fr.Element
+		for k, wk := range ws {
+			if wk == nil {
+				continue
+			}
+			for i := start; i < end; i++ {
+				t.Mul(&scale[k], &wk[i])
+				w[i].Add(&w[i], &t)
+			}
+		}
+	})
+	var t fr.Element
+	for k, form := range forms {
+		if ws[k] != nil {
+			continue
+		}
+		for _, tm := range form { // only table entries
+			t.Mul(&scale[k], &tm.Coef)
+			w[tm.Index].Add(&w[tm.Index], &t)
+		}
+	}
+
+	return w
+}
+
+// OpenBatchWithMaskWeighted is OpenBatchWithMask with the weight tables
+// ws = Weights(forms, 2^p.NumVars) already built; ws may be nil.
+func OpenBatchWithMaskWeighted(tr Transcript, p Params, cs []*Committed, forms []Form, ws []polynomial.MultiLin, values [][]fr.Element, cm *Committed) (*Proof, error) {
+	if cm == nil || len(cm.tables) != 1 || cm.salts == nil || len(cm.tables[0]) != 1<<p.NumVars {
+		return nil, errors.New("whir: the mask must be one salted polynomial of full size")
+	}
+	mask := cm.tables[0]
+	var tablesIn []polynomial.MultiLin
+	roots := make([]Digest, len(cs))
+	for i, c := range cs {
+		tablesIn = append(tablesIn, c.tables...)
+		roots[i] = c.Root
+	}
+	if err := checkShape(p, len(tablesIn), forms, values); err != nil {
+		return nil, err
+	}
+	bindStatement(tr, roots, forms, values)
+
+	// the mask polynomial: uniform, committed with salted leaves, with an
+	// out-of-domain sample of its own; it joins the batch as last polynomial
+	proof := &Proof{}
+	proof.MaskRoot = cm.Root
+	tr.Append("whir/mask", cm.Root[:])
+	if ws == nil {
+		ws = Weights(forms, 1<<p.NumVars)
+	}
+	forms = append(append([]Form(nil), forms...), At(pow(tr.Challenge("whir/mask/ood"), p.NumVars)))
+	ws = append(append([]polynomial.MultiLin(nil), ws...), forms[len(forms)-1].weight(1<<p.NumVars))
+	last := len(forms) - 1
+	proof.MaskValues = evaluations([]polynomial.MultiLin{mask}, forms, ws)[0]
+	proof.MaskOOD = make([]fr.Element, len(tablesIn))
+	for j, row := range evaluations(tablesIn, forms[last:], ws[last:]) {
+		proof.MaskOOD[j] = row[0]
+	}
+	tr.AppendElements("whir/mask/values", proof.MaskValues...)
+	tr.AppendElements("whir/mask/ood/values", proof.MaskOOD...)
+	tablesIn = append(tablesIn, mask)
+	cs = append(append([]*Committed(nil), cs...), cm)
+
+	// virtual polynomial ĝ = Σ_j γ^j·f̂_j (Construction 7.4)
+	batch := powers(tr.Challenge("whir/batch"), len(tablesIn))
+	f := make(polynomial.MultiLin, 1<<p.NumVars)
+	par.Range(len(f), 1<<12, func(start, end int) {
+		var t fr.Element
+		for j, tab := range tablesIn {
+			for i := start; i < end; i++ {
+				t.Mul(&batch[j], &tab[i])
+				f[i].Add(&f[i], &t)
+			}
+		}
+	})
+
+	// combine the constraints: W = Σ_k γ₀^k · (weight of form k)
+	// (Construction 5.5)
+	combine := powers(tr.Challenge("whir/combine"), len(forms))
+	w := combineWeights(len(f), forms, ws, combine)
+	tables := []polynomial.MultiLin{f, w}
+
+	proof.Initial, _ = sumcheck.ProveRounds(tr, tables, product, p.Rounds[0].Fold)
+
+	prev := cs
+	var coef fr.Element
+	for i := 1; i < len(p.Rounds); i++ {
+		r, rPrev := p.Rounds[i], p.Rounds[i-1]
+		// commit to f_i, the encoding of f̂_i = f̂_{i−1}(α_{i−1}, ·) on L_i
+		cur := commitOne(tables[0].Clone(), r)
+		rp := RoundProof{Root: cur.Root}
+		tr.Append("whir/root", cur.Root[:])
+
+		// out-of-domain point and answer
+		z0 := tr.Challenge("whir/ood")
+		z0pow := pow(z0, r.NumVars)
+		rp.OOD = tables[0].Evaluate(z0pow, nil)
+		tr.AppendElements("whir/ood/answer", rp.OOD)
+
+		// shift queries on f_{i−1} and combination challenge
+		idx := queryIndices(tr, rPrev.Queries, rPrev.Leaves())
+		gamma := tr.Challenge("whir/gamma")
+		rp.Queries = openQueries(prev, rPrev.Fold, idx)
+
+		// W_i = W_{i−1}(α_{i−1}, ·) + Σ_j γ^(j+1)·eq(pow(z_j), ·)
+		coef = gamma
+		pts := make([][]fr.Element, 0, len(idx)+1)
+		coefs := make([]fr.Element, 0, len(idx)+1)
+		pts, coefs = append(pts, z0pow), append(coefs, coef)
+		for _, ix := range idx {
+			coef.Mul(&coef, &gamma)
+			// z_j = y = (ω^ix)^(2^k) ∈ L_{i−1}^(2^k)
+			y := domainElement(rPrev.LogDomain-rPrev.Fold, ix)
+			pts, coefs = append(pts, pow(y, r.NumVars)), append(coefs, coef)
+		}
+		addEqs(tables[1], pts, coefs)
+
+		rp.Sumcheck, _ = sumcheck.ProveRounds(tr, tables, product, r.Fold)
+		proof.Rounds = append(proof.Rounds, rp)
+		prev = []*Committed{cur}
+	}
+
+	// final polynomial in clear, then queries on f_{M−1}
+	lastRound := p.Rounds[len(p.Rounds)-1]
+	proof.Final = tables[0].Clone()
+	tr.AppendElements("whir/final", proof.Final...)
+	proof.FinalQueries = openQueries(prev, lastRound.Fold, queryIndices(tr, lastRound.Queries, lastRound.Leaves()))
+
+	return proof, nil
+}
+
+// Evaluations returns values[j][k] = forms[k] applied to polynomial j, for
+// all committed polynomials j, in commitment order.
+func Evaluations(cs []*Committed, forms []Form) [][]fr.Element {
+	if len(cs) == 0 {
+		return nil
+	}
+
+	return EvaluationsWeighted(cs, forms, Weights(forms, len(cs[0].tables[0])))
 }
 
 // innerProduct returns Σ_i a[i]·b[i].
@@ -532,105 +700,7 @@ func OpenBatch(tr Transcript, p Params, cs []*Committed, forms []Form, values []
 // OpenBatchWithMask is OpenBatch with a mask prepared by CommitMask. A mask
 // must be used for one opening only.
 func OpenBatchWithMask(tr Transcript, p Params, cs []*Committed, forms []Form, values [][]fr.Element, cm *Committed) (*Proof, error) {
-	if cm == nil || len(cm.tables) != 1 || cm.salts == nil || len(cm.tables[0]) != 1<<p.NumVars {
-		return nil, errors.New("whir: the mask must be one salted polynomial of full size")
-	}
-	mask := cm.tables[0]
-	var tablesIn []polynomial.MultiLin
-	roots := make([]Digest, len(cs))
-	for i, c := range cs {
-		tablesIn = append(tablesIn, c.tables...)
-		roots[i] = c.Root
-	}
-	if err := checkShape(p, len(tablesIn), forms, values); err != nil {
-		return nil, err
-	}
-	bindStatement(tr, roots, forms, values)
-
-	// the mask polynomial: uniform, committed with salted leaves, with an
-	// out-of-domain sample of its own; it joins the batch as last polynomial
-	proof := &Proof{}
-	proof.MaskRoot = cm.Root
-	tr.Append("whir/mask", cm.Root[:])
-	forms = append(append([]Form(nil), forms...), At(pow(tr.Challenge("whir/mask/ood"), p.NumVars)))
-	last := len(forms) - 1
-	proof.MaskValues = Evaluations([]*Committed{cm}, forms)[0]
-	proof.MaskOOD = make([]fr.Element, len(tablesIn))
-	for j, row := range Evaluations(cs, forms[last:]) {
-		proof.MaskOOD[j] = row[0]
-	}
-	tr.AppendElements("whir/mask/values", proof.MaskValues...)
-	tr.AppendElements("whir/mask/ood/values", proof.MaskOOD...)
-	tablesIn = append(tablesIn, mask)
-	cs = append(append([]*Committed(nil), cs...), cm)
-
-	// virtual polynomial ĝ = Σ_j γ^j·f̂_j (Construction 7.4)
-	batch := powers(tr.Challenge("whir/batch"), len(tablesIn))
-	f := make(polynomial.MultiLin, 1<<p.NumVars)
-	par.Range(len(f), 1<<12, func(start, end int) {
-		var t fr.Element
-		for j, tab := range tablesIn {
-			for i := start; i < end; i++ {
-				t.Mul(&batch[j], &tab[i])
-				f[i].Add(&f[i], &t)
-			}
-		}
-	})
-
-	// combine the constraints: W = Σ_k γ₀^k · (weight of form k)
-	// (Construction 5.5)
-	combine := powers(tr.Challenge("whir/combine"), len(forms))
-	w := make(polynomial.MultiLin, len(f))
-	addForms(w, forms, combine)
-	tables := []polynomial.MultiLin{f, w}
-
-	proof.Initial, _ = sumcheck.ProveRounds(tr, tables, product, p.Rounds[0].Fold)
-
-	prev := cs
-	var coef fr.Element
-	for i := 1; i < len(p.Rounds); i++ {
-		r, rPrev := p.Rounds[i], p.Rounds[i-1]
-		// commit to f_i, the encoding of f̂_i = f̂_{i−1}(α_{i−1}, ·) on L_i
-		cur := commitOne(tables[0].Clone(), r)
-		rp := RoundProof{Root: cur.Root}
-		tr.Append("whir/root", cur.Root[:])
-
-		// out-of-domain point and answer
-		z0 := tr.Challenge("whir/ood")
-		z0pow := pow(z0, r.NumVars)
-		rp.OOD = tables[0].Evaluate(z0pow, nil)
-		tr.AppendElements("whir/ood/answer", rp.OOD)
-
-		// shift queries on f_{i−1} and combination challenge
-		idx := queryIndices(tr, rPrev.Queries, rPrev.Leaves())
-		gamma := tr.Challenge("whir/gamma")
-		rp.Queries = openQueries(prev, rPrev.Fold, idx)
-
-		// W_i = W_{i−1}(α_{i−1}, ·) + Σ_j γ^(j+1)·eq(pow(z_j), ·)
-		coef = gamma
-		pts := make([][]fr.Element, 0, len(idx)+1)
-		coefs := make([]fr.Element, 0, len(idx)+1)
-		pts, coefs = append(pts, z0pow), append(coefs, coef)
-		for _, ix := range idx {
-			coef.Mul(&coef, &gamma)
-			// z_j = y = (ω^ix)^(2^k) ∈ L_{i−1}^(2^k)
-			y := domainElement(rPrev.LogDomain-rPrev.Fold, ix)
-			pts, coefs = append(pts, pow(y, r.NumVars)), append(coefs, coef)
-		}
-		addEqs(tables[1], pts, coefs)
-
-		rp.Sumcheck, _ = sumcheck.ProveRounds(tr, tables, product, r.Fold)
-		proof.Rounds = append(proof.Rounds, rp)
-		prev = []*Committed{cur}
-	}
-
-	// final polynomial in clear, then queries on f_{M−1}
-	lastRound := p.Rounds[len(p.Rounds)-1]
-	proof.Final = tables[0].Clone()
-	tr.AppendElements("whir/final", proof.Final...)
-	proof.FinalQueries = openQueries(prev, lastRound.Fold, queryIndices(tr, lastRound.Queries, lastRound.Leaves()))
-
-	return proof, nil
+	return OpenBatchWithMaskWeighted(tr, p, cs, forms, nil, values, cm)
 }
 
 // term is one summand coef·eq(point, ·) of the weight, created when `offset`

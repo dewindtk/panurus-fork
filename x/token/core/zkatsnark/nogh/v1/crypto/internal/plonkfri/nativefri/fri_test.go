@@ -25,7 +25,7 @@ func TestMerkleTreeMatchesGnarkCrypto(t *testing.T) {
 		for i, e := range randPoly(t, size) {
 			leaves[i] = e.Marshal()
 		}
-		ours := newMerkleTree(h, leaves)
+		ours := newMerkleTree(sha256.New, leaves)
 		for i := range size {
 			ref := merkletree.New(h)
 			if err := ref.SetIndex(uint64(i)); err != nil {

@@ -72,16 +72,13 @@ type merkleTree struct {
 	levels [][]Digest
 }
 
-// newMerkleTree builds a tree over a power-of-two number of leaves.
-func newMerkleTree(leaves [][]fr.Element, salts [][]byte) *merkleTree {
-	level := make([]Digest, len(leaves))
-	par.Range(len(leaves), 256, func(start, end int) {
+// newMerkleTreeFrom builds a tree over nbLeaves leaves (a power of two) whose
+// leaf hashes leafHash(i) are computed in parallel.
+func newMerkleTreeFrom(nbLeaves int, leafHash func(i int) Digest) *merkleTree {
+	level := make([]Digest, nbLeaves)
+	par.Range(nbLeaves, 256, func(start, end int) {
 		for i := start; i < end; i++ {
-			var salt []byte
-			if salts != nil {
-				salt = salts[i]
-			}
-			level[i] = hashLeaf(leaves[i], salt)
+			level[i] = leafHash(i)
 		}
 	})
 	t := &merkleTree{levels: [][]Digest{level}}
@@ -98,6 +95,31 @@ func newMerkleTree(leaves [][]fr.Element, salts [][]byte) *merkleTree {
 	}
 
 	return t
+}
+
+// hashCodewordLeaf returns the hash of leaf i of the codewords, folding k:
+// for each codeword cw in turn its 2^k values cw[i + j·nb], j < 2^k, with
+// nb = len(cw)/2^k. It equals hashLeaf of the leaf as Committed.leaf builds
+// it, without copying the values out of the codewords.
+func hashCodewordLeaf(codewords [][]fr.Element, k, i int, salt []byte) Digest {
+	h := sha256.New()
+	if salt == nil {
+		h.Write([]byte{prefixLeaf})
+	} else {
+		h.Write([]byte{prefixSaltedLeaf})
+		h.Write(salt)
+	}
+	for _, cw := range codewords {
+		nb := len(cw) >> k
+		for j := range 1 << k {
+			b := cw[i+j*nb].Bytes()
+			h.Write(b[:])
+		}
+	}
+	var d Digest
+	h.Sum(d[:0])
+
+	return d
 }
 
 func (t *merkleTree) root() Digest { return t.levels[len(t.levels)-1][0] }

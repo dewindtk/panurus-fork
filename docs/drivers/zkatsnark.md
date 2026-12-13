@@ -57,8 +57,8 @@ parameters generated with the fork remain valid.
   multiplication). `gadgets.ValueCommitCircuit` therefore computes `v·V + rcv·R` with a single
   `DoubleBaseScalarMul`, which uses no commitments. This circuit is shared by all proof systems, so
   the keys of every proof system differ from those generated before this change.
-- **Large proofs.** A proof is about 841 KiB, roughly 1600x a `plonk` proof, and proving takes about
-  2.5x longer. Verifying keys are tiny (172 B) but proving keys are about 3 MiB for the output circuit.
+- **Large proofs.** A proof is about 841 KiB, roughly 1600x a `plonk` proof, and proving takes
+  roughly as long (about 2.5x longer before the FRI prover was parallelised). Verifying keys are tiny (172 B) but proving keys are about 3 MiB for the output circuit.
   Loading a proving key (`NewProvingKey`) recomputes the derived key material and is about 6x slower
   than for `plonk`, so load it once per key, as `prepared` already does.
 - **Resource limits.** `driver.ResourceLimits.MaxProofBytes` defaults to 128 KiB and is enforced by the
@@ -139,10 +139,10 @@ externally reviewed**, so treat it as experimental.
 
   | | Proof | Prove | Verify | Verifying key | Proving key |
   |---|---|---|---|---|---|
-  | `plonkfri`   | 841 KiB  | 536 ms | 4.1 ms  | 172 B | ~2.9 MiB |
-  | `hyperplonk` | 1001 KiB | 149 ms | 5.3 ms  | 81 B  | ~4.5 MiB |
+  | `plonkfri`   | 841 KiB  | 188 ms | 1.9 ms  | 172 B | ~2.9 MiB |
+  | `hyperplonk` | 1001 KiB | 109 ms | 4.2 ms  | 81 B  | ~4.5 MiB |
 
-  Proving is about 3.6x faster than `plonkfri`; verifying is about 1.3x slower and proofs about 20 % larger.
+  Proving is about 1.7x faster than `plonkfri`; verifying is about 2.2x slower and proofs about 20 % larger.
 - **Resource limits.** As for `plonkfri`, operators must raise `maxRequestBytes` and `maxActionBytes`; the test
   fixtures use the same limits for both systems (`testutils.ResourceLimitsFor`).
 

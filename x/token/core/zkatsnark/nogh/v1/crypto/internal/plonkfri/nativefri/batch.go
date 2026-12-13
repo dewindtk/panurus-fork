@@ -160,14 +160,7 @@ func (s *Scheme) commitEvals(evals [][]fr.Element) *Committed {
 	n := len(s.points)
 	c := &Committed{evals: evals}
 	polys := evals
-	leaves := make([][]byte, n)
-	for i := range leaves {
-		leaves[i] = make([]byte, 0, len(polys)*fr.Bytes)
-		for j := range polys {
-			leaves[i] = append(leaves[i], c.evals[j][i].Marshal()...)
-		}
-	}
-	c.tree = newMerkleTree(s.newHash(), leaves)
+	c.tree = newMerkleTree(s.newHash, marshalRows(polys, n))
 	c.Root = c.tree.root()
 	c.NbPolys = len(polys)
 
@@ -330,25 +323,7 @@ func (s *Scheme) open(seed []byte, committed []*Committed, claims []Claim, mask 
 	// layer 0 (virtual): q = R + Σₜ λ^(firstClaimPower+t)·(fₜ − vₜ)/(X − zₜ) on
 	// a·D, in sorted order.
 	n := len(s.points)
-	q := make([]fr.Element, n)
-	copy(q, mask.evals[0])
-	den := make([]fr.Element, n)
-	var t fr.Element
-	coef := s.claimCoefficient(lambda)
-	for _, cl := range claims {
-		for i := range den {
-			den[i].Sub(&s.points[i], &cl.Point)
-		}
-		den = fr.BatchInvert(den)
-		for k, ref := range cl.Polys {
-			f := committed[ref.Commitment].evals[ref.Poly]
-			for i := range q {
-				t.Sub(&f[i], &cl.Values[k]).Mul(&t, &den[i]).Mul(&t, &coef)
-				q[i].Add(&q[i], &t)
-			}
-			coef.Mul(&coef, &lambda)
-		}
-	}
+	q := s.deepQuotient(committed, claims, lambda, mask.evals[0])
 
 	// COMMIT phase: fold layer 0, commit to layers 1..nbSteps-1.
 	trees := make([]merkleTree, s.nbSteps)
@@ -357,11 +332,7 @@ func (s *Scheme) open(seed []byte, committed []*Committed, claims []Claim, mask 
 	gInv.Set(&s.domain.GeneratorInv)
 	for i := range s.nbSteps {
 		if i > 0 {
-			leaves := make([][]byte, len(sorted))
-			for k := range sorted {
-				leaves[k] = sorted[k].Marshal()
-			}
-			trees[i] = newMerkleTree(s.newHash(), leaves)
+			trees[i] = newMerkleTree(s.newHash, marshalRows([][]fr.Element{sorted}, len(sorted)))
 			proof.Roots = append(proof.Roots, trees[i].root())
 			if err := fs.Bind(names[1+i], trees[i].root()); err != nil {
 				return nil, err
@@ -403,14 +374,132 @@ func (s *Scheme) open(seed []byte, committed []*Committed, claims []Claim, mask 
 	return proof, nil
 }
 
+// deepQuotient returns q = R + Σₜ λ^(firstClaimPower+t)·(fₜ − vₜ)/(X − zₜ)
+// on the sorted domain. Per claim the numerators are summed first,
+//
+//	Σ_k c_k·(f_k(x) − v_k)/(x − z) = (Σ_k c_k·f_k(x) − Σ_k c_k·v_k)/(x − z),
+//
+// so each point costs one multiplication by the inverse denominator per
+// claim. The domain is split into chunks processed in parallel, each with one
+// batch inversion per claim. The result is the same field element as the
+// term-by-term sum.
+func (s *Scheme) deepQuotient(committed []*Committed, claims []Claim, lambda fr.Element, mask []fr.Element) []fr.Element {
+	n := len(s.points)
+	q := make([]fr.Element, n)
+	copy(q, mask)
+	// per claim: the coefficients c_k, the polynomials f_k, and Σ_k c_k·v_k
+	type claimTerms struct {
+		coefs []fr.Element
+		polys [][]fr.Element
+		cv    fr.Element
+	}
+	terms := make([]claimTerms, len(claims))
+	coef := s.claimCoefficient(lambda)
+	var t fr.Element
+	for c, cl := range claims {
+		ct := &terms[c]
+		ct.coefs = make([]fr.Element, len(cl.Polys))
+		ct.polys = make([][]fr.Element, len(cl.Polys))
+		for k, ref := range cl.Polys {
+			ct.coefs[k] = coef
+			ct.polys[k] = committed[ref.Commitment].evals[ref.Poly]
+			t.Mul(&coef, &cl.Values[k])
+			ct.cv.Add(&ct.cv, &t)
+			coef.Mul(&coef, &lambda)
+		}
+	}
+	parallelize(n, func(start, end int) {
+		den := make([]fr.Element, end-start)
+		var acc, x fr.Element
+		for c, cl := range claims {
+			for i := start; i < end; i++ {
+				den[i-start].Sub(&s.points[i], &cl.Point)
+			}
+			inv := fr.BatchInvert(den)
+			ct := &terms[c]
+			for i := start; i < end; i++ {
+				acc.Neg(&ct.cv)
+				for k := range ct.polys {
+					x.Mul(&ct.coefs[k], &ct.polys[k][i])
+					acc.Add(&acc, &x)
+				}
+				acc.Mul(&acc, &inv[i-start])
+				q[i].Add(&q[i], &acc)
+			}
+		}
+	})
+
+	return q
+}
+
+// marshalRows returns the n leaves whose i-th holds polys[0][i] ∥ polys[1][i]
+// ∥ … in canonical big-endian form, all backed by one buffer and filled in
+// parallel.
+func marshalRows(polys [][]fr.Element, n int) [][]byte {
+	w := len(polys) * fr.Bytes
+	buf := make([]byte, n*w)
+	leaves := make([][]byte, n)
+	parallelize(n, func(start, end int) {
+		for i := start; i < end; i++ {
+			row := buf[i*w : (i+1)*w : (i+1)*w]
+			for j := range polys {
+				fr.BigEndian.PutElement((*[fr.Bytes]byte)(row[j*fr.Bytes:(j+1)*fr.Bytes]), polys[j][i])
+			}
+			leaves[i] = row
+		}
+	})
+
+	return leaves
+}
+
+// verifyScratch is the hasher and buffers one verification reuses for all
+// its Merkle paths, so that checking a path allocates nothing.
+type verifyScratch struct {
+	h   hash.Hash
+	buf [3][]byte
+	den []fr.Element
+}
+
+// verifyPair is verifyPair with the scratch's hasher, hashing into its
+// buffers instead of allocating a slice per hash.
+func (vs *verifyScratch) verifyPair(root []byte, op PairOpening, p, nbLeaves int) bool {
+	if nbLeaves < 2 || p < 0 || 2*p+1 >= nbLeaves || len(op.Path) != bits.TrailingZeros(uint(nbLeaves))-1 {
+		return false
+	}
+	h := vs.h
+	sum := func(dst int, a, b []byte) {
+		h.Reset()
+		h.Write(a) // hash.Hash.Write never returns an error
+		if b != nil {
+			h.Write(b)
+		}
+		vs.buf[dst] = h.Sum(vs.buf[dst][:0])
+	}
+	sum(0, op.Rows[0], nil)
+	sum(1, op.Rows[1], nil)
+	sum(2, vs.buf[0], vs.buf[1])
+	i := p
+	for _, sib := range op.Path {
+		if i%2 == 0 {
+			sum(2, vs.buf[2], sib)
+		} else {
+			sum(2, sib, vs.buf[2])
+		}
+		i >>= 1
+	}
+
+	return bytes.Equal(vs.buf[2], root)
+}
+
 // Verify checks a proof of the claims against the commitments.
 func (s *Scheme) Verify(seed []byte, commitments []Commitment, claims []Claim, proof *BatchProof) error {
 	lambda, xi, positions, err := s.replay(seed, commitments, claims, proof)
 	if err != nil {
 		return err
 	}
+	vs := &verifyScratch{h: s.newHash()}
 	for k, pos := range positions {
-		if err := s.verifyBatchQuery(commitments, claims, lambda, xi, proof, &proof.Queries[k], pos); err != nil {
+		if err := s.verifyBatchQuery(vs, commitments, claims, lambda, xi, proof, &proof.Queries[k], pos); err != nil {
 			return err
 		}
 	}
@@ -464,7 +553,7 @@ func (s *Scheme) QueriedPoints(seed []byte, commitments []Commitment, claims []C
 	return res, nil
 }
 
-func (s *Scheme) verifyBatchQuery(commitments []Commitment, claims []Claim, lambda fr.Element, xi []fr.Element, proof *BatchProof, bq *BatchQuery, pos int) error {
+func (s *Scheme) verifyBatchQuery(vs *verifyScratch, commitments []Commitment, claims []Claim, lambda fr.Element, xi []fr.Element, proof *BatchProof, bq *BatchQuery, pos int) error {
 	n := len(s.points)
 	if len(bq.Commitments) != len(commitments) || len(bq.Layers) != s.nbSteps-1 {
 		return ErrMalformedProof
@@ -476,7 +565,7 @@ func (s *Scheme) verifyBatchQuery(commitments []Commitment, claims []Claim, lamb
 	rows := make([][2][]fr.Element, len(commitments))
 	for c, com := range commitments {
 		op := bq.Commitments[c]
-		if !verifyPair(s.newHash(), com.Root, op, p, n) {
+		if !vs.verifyPair(com.Root, op, p, n) {
 			return ErrMerklePath
 		}
 		for side := range 2 {
@@ -489,7 +578,7 @@ func (s *Scheme) verifyBatchQuery(commitments []Commitment, claims []Claim, lamb
 	}
 	// q starts with the mask R
 	var cur [2]fr.Element
-	if !verifyPair(s.newHash(), proof.Mask, bq.Mask, p, n) {
+	if !vs.verifyPair(proof.Mask, bq.Mask, p, n) {
 		return ErrMerklePath
 	}
 	for side := range 2 {
@@ -499,14 +588,24 @@ func (s *Scheme) verifyBatchQuery(commitments []Commitment, claims []Claim, lamb
 		}
 		cur[side] = v[0]
 	}
+	// all 1/(x − z) of this query, both sides and every claim, with one
+	// batch inversion
+	vs.den = vs.den[:0]
 	for side := range 2 {
-		x := s.points[2*p+side]
-		var t, d fr.Element
-		coef := s.claimCoefficient(lambda)
+		var d fr.Element
 		for _, cl := range claims {
-			d.Sub(&x, &cl.Point).Inverse(&d)
+			d.Sub(&s.points[2*p+side], &cl.Point)
+			vs.den = append(vs.den, d)
+		}
+	}
+	inv := fr.BatchInvert(vs.den)
+	for side := range 2 {
+		var t fr.Element
+		coef := s.claimCoefficient(lambda)
+		for c, cl := range claims {
+			d := &inv[side*len(claims)+c]
 			for k, ref := range cl.Polys {
-				t.Sub(&rows[ref.Commitment][side][ref.Poly], &cl.Values[k]).Mul(&t, &d).Mul(&t, &coef)
+				t.Sub(&rows[ref.Commitment][side][ref.Poly], &cl.Values[k]).Mul(&t, d).Mul(&t, &coef)
 				cur[side].Add(&cur[side], &t)
 				coef.Mul(&coef, &lambda)
 			}
@@ -514,18 +613,22 @@ func (s *Scheme) verifyBatchQuery(commitments []Commitment, claims []Claim, lamb
 	}
 
 	// folding chain, as in verifyQuery (plain FRI over D on q(a·X)).
-	return s.foldChain(bq, proof, cur, xi, si)
+	return s.foldChain(vs, bq, proof, cur, xi, si)
 }
 
 // foldChain checks the folding from layer 0 (values cur at sorted positions
 // 2·(si[0]/2), 2·(si[0]/2)+1) down to proof.Evaluation.
-func (s *Scheme) foldChain(bq *BatchQuery, proof *BatchProof, cur [2]fr.Element, xi []fr.Element, si []int) error {
+func (s *Scheme) foldChain(vs *verifyScratch, bq *BatchQuery, proof *BatchProof, cur [2]fr.Element, xi []fr.Element, si []int) error {
 	n := len(s.points)
-	var accGInv fr.Element
-	accGInv.Set(&s.domain.GeneratorInv)
+	// xInv = g_i^(−p_i), the inverse of the left point of the pair at layer i
+	// (g_i = g^(2^i), p_i = si[i]/2). One exponentiation for layer 0; then
+	// the folded point is x_i², which is the left point of the next pair if
+	// si[i+1] is even and its negation otherwise, so
+	// g_{i+1}^(−p_{i+1}) = ±(g_i^(−p_i))².
+	var xInv fr.Element
+	xInv.Exp(s.domain.GeneratorInv, big.NewInt(int64(si[0]/2)))
 	for i := range s.nbSteps {
-		f := foldStep(cur, accGInv, xi[i], si[i]/2)
-		accGInv.Square(&accGInv)
+		f := foldStep(cur, xInv, xi[i])
 		if i == s.nbSteps-1 {
 			if !f.Equal(&proof.Evaluation) {
 				return ErrProximityTestFolding
@@ -533,8 +636,12 @@ func (s *Scheme) foldChain(bq *BatchQuery, proof *BatchProof, cur [2]fr.Element,
 
 			return nil
 		}
+		xInv.Square(&xInv)
+		if si[i+1]%2 == 1 {
+			xInv.Neg(&xInv)
+		}
 		op := bq.Layers[i]
-		if !verifyPair(s.newHash(), proof.Roots[i], op, si[i+1]/2, n>>uint(i+1)) {
+		if !vs.verifyPair(proof.Roots[i], op, si[i+1]/2, n>>uint(i+1)) {
 			return ErrMerklePath
 		}
 		for side := range 2 {
@@ -564,14 +671,13 @@ func (s *Scheme) claimCoefficient(lambda fr.Element) fr.Element {
 	return c
 }
 
-// foldStep folds the pair (l, r) = (P(g^p), P(−g^p)) with challenge x:
-// (P₀ + x·P₁)(g^{2p}) where P(X) = P₀(X²) + X·P₁(X²).
-func foldStep(pair [2]fr.Element, gInv, x fr.Element, p int) fr.Element {
-	var ginv, fe, fo fr.Element
-	ginv.Exp(gInv, big.NewInt(int64(p)))
+// foldStep folds the pair (l, r) = (P(x), P(−x)) with challenge c, given
+// xInv = 1/x: (P₀ + c·P₁)(x²) where P(X) = P₀(X²) + X·P₁(X²).
+func foldStep(pair [2]fr.Element, xInv, c fr.Element) fr.Element {
+	var fe, fo fr.Element
 	fe.Add(&pair[0], &pair[1])
-	fo.Sub(&pair[0], &pair[1]).Mul(&fo, &ginv)
-	fo.Mul(&fo, &x).Add(&fo, &fe).Mul(&fo, &twoInv)
+	fo.Sub(&pair[0], &pair[1]).Mul(&fo, &xInv)
+	fo.Mul(&fo, &c).Add(&fo, &fe).Mul(&fo, &twoInv)
 
 	return fo
 }
@@ -601,24 +707,4 @@ func (t merkleTree) pairProof(p int) PairOpening {
 	}
 
 	return op
-}
-
-// verifyPair checks a PairOpening of leaves 2p, 2p+1 of a tree with
-// nbLeaves leaves against root.
-func verifyPair(h hash.Hash, root []byte, op PairOpening, p, nbLeaves int) bool {
-	if nbLeaves < 2 || p < 0 || 2*p+1 >= nbLeaves || len(op.Path) != bits.TrailingZeros(uint(nbLeaves))-1 {
-		return false
-	}
-	node := hashOf(h, hashOf(h, op.Rows[0]), hashOf(h, op.Rows[1]))
-	i := p
-	for _, sib := range op.Path {
-		if i%2 == 0 {
-			node = hashOf(h, node, sib)
-		} else {
-			node = hashOf(h, sib, node)
-		}
-		i >>= 1
-	}
-
-	return bytes.Equal(node, root)
 }

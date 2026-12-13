@@ -27,12 +27,18 @@ SPDX-License-Identifier: Apache-2.0
 //   - backend/plonkfri/suite_test.go is omitted: it runs gnark's internal
 //     circuit corpus (internal/backend/circuits), not importable from here;
 //   - gnark's internal/utils.Parallelize is replaced by a local copy
-//     (parallel.go);
+//     (parallel.go here and in ../nativefri);
 //   - errors are built with the fabric-smart-client errors package, as
 //     required by the Panurus coding conventions; sentinel errors are
 //     unchanged and still match with errors.Is;
 //   - lint fixes (overflow-checked integer conversions in the decoders,
-//     non-deprecated bit reversal, style).
+//     non-deprecated bit reversal, style);
+//   - speed-ups, also made in the fork, that change neither the transcript
+//     nor the proofs: nativefri builds its Merkle trees and the layer-0 DEEP
+//     quotient in parallel (numerators summed per claim, one batch inversion
+//     per chunk); its verifier batches the inversions of a query, gets the
+//     fold points by squaring instead of exponentiation, and hashes into
+//     reused buffers. The test-only helper verifyPair moved to batch_test.go.
 //
 // # Security status
 //

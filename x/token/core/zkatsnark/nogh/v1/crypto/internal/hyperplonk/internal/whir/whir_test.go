@@ -13,6 +13,7 @@ import (
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr/polynomial"
 
+	"github.com/LFDT-Panurus/panurus-labs/x/token/core/zkatsnark/nogh/v1/crypto/internal/hyperplonk/internal/par"
 	"github.com/LFDT-Panurus/panurus-labs/x/token/core/zkatsnark/nogh/v1/crypto/internal/hyperplonk/internal/sumcheck"
 	"github.com/LFDT-Panurus/panurus-labs/x/token/core/zkatsnark/nogh/v1/crypto/internal/hyperplonk/internal/transcript"
 )
@@ -967,4 +968,37 @@ func openWithMask(tr Transcript, p Params, cs []*Committed, forms []Form, values
 	}
 
 	return OpenBatchWithMask(tr, p, cs, forms, values, cm)
+}
+
+// newMerkleTree builds a tree over a power-of-two number of leaves.
+func newMerkleTree(leaves [][]fr.Element, salts [][]byte) *merkleTree {
+	return newMerkleTreeFrom(len(leaves), func(i int) Digest {
+		var salt []byte
+		if salts != nil {
+			salt = salts[i]
+		}
+
+		return hashLeaf(leaves[i], salt)
+	})
+}
+
+// leaves groups a codeword on L (|L| = N) into N/2^k leaves. Leaf i holds
+// f(x·ζ^j), j = 0..2^k−1, for x = ω^i and ζ = ω^(N/2^k): the 2^k points of L
+// whose 2^k-th power is y = ω^(i·2^k). These are exactly the values needed to
+// evaluate the k-fold folding at y.
+func leaves(codeword []fr.Element, k int) [][]fr.Element {
+	nb := len(codeword) >> k
+	out := make([][]fr.Element, nb)
+	flat := make([]fr.Element, len(codeword))
+	par.Range(nb, 1024, func(start, end int) {
+		for i := start; i < end; i++ {
+			leaf := flat[i<<k : (i+1)<<k : (i+1)<<k] // capacity capped: appending to a leaf must not reach the next one
+			for j := range leaf {
+				leaf[j] = codeword[i+j*nb]
+			}
+			out[i] = leaf
+		}
+	})
+
+	return out
 }

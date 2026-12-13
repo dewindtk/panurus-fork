@@ -145,27 +145,6 @@ func encode(table polynomial.MultiLin, logDomain int) []fr.Element {
 	return coeffs
 }
 
-// leaves groups a codeword on L (|L| = N) into N/2^k leaves. Leaf i holds
-// f(x·ζ^j), j = 0..2^k−1, for x = ω^i and ζ = ω^(N/2^k): the 2^k points of L
-// whose 2^k-th power is y = ω^(i·2^k). These are exactly the values needed to
-// evaluate the k-fold folding at y.
-func leaves(codeword []fr.Element, k int) [][]fr.Element {
-	nb := len(codeword) >> k
-	out := make([][]fr.Element, nb)
-	flat := make([]fr.Element, len(codeword))
-	par.Range(nb, 1024, func(start, end int) {
-		for i := start; i < end; i++ {
-			leaf := flat[i<<k : (i+1)<<k : (i+1)<<k] // capacity capped: appending to a leaf must not reach the next one
-			for j := range leaf {
-				leaf[j] = codeword[i+j*nb]
-			}
-			out[i] = leaf
-		}
-	})
-
-	return out
-}
-
 // foldLeaf computes Fold(f, α)(y) from leaf i (ePrint 2024/1586, Def. 4.14):
 //
 //	Fold(f, α)(x²) = (f(x) + f(−x))/2 + α·(f(x) − f(−x))/(2x),

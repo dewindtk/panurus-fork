@@ -78,7 +78,13 @@
 //     transcript nor the proofs: cbip.VerifyRounds updates the running claim
 //     in place, the verifier combines affine maps with cbip.Combination
 //     instead of allocating per term, and whir caches the subgroup
-//     generators and their inverses so foldLeaf needs no field inversion.
+//     generators and their inverses so foldLeaf needs no field inversion;
+//   - further speed-ups, also made in the fork, that change neither the
+//     transcript nor the proofs: cbip.Affine is stored sparsely, Lagrange
+//     denominators are cached (sumcheck.Lagrange), the prover builds the
+//     weight tables of the opening's forms once (whir.Weights) and hashes
+//     Merkle leaves straight from the codewords. The test-only helpers
+//     whir.newMerkleTree and whir.leaves moved to whir_test.go.
 //
 // # Security status
 //
@@ -379,25 +385,22 @@ func statement(claims []piop.Claim, linear []cbip.Affine, rho fr.Element, numVar
 	if len(linear) == 0 {
 		return nil, nil, ErrInvalidProof
 	}
-	size := len(linear[0].T)
-	merged := cbip.Constant(fr.Element{}, size)
-	var pow fr.Element
-	pow.SetOne()
-	for _, l := range linear {
-		merged = merged.Add(l.Scale(pow))
-		pow.Mul(&pow, &rho)
+	size := linear[0].Size()
+	pows := make([]fr.Element, len(linear))
+	pows[0].SetOne()
+	for i := 1; i < len(pows); i++ {
+		pows[i].Mul(&pows[i-1], &rho)
 	}
+	merged := cbip.Combination(size, pows, linear)
 	// pad coordinate j sits in row rows[j] of column 3, entry 4·row + 3 of W
 	rows := piop.PadRows(numVars)
 	if len(rows) != size {
 		return nil, nil, ErrInvalidProof
 	}
 	var padForm whir.Form
-	for j := range merged.T {
-		if !merged.T[j].IsZero() {
-			padForm = append(padForm, whir.Term{Coef: merged.T[j], Index: 4*rows[j] + 3, AtIndex: true})
-		}
-	}
+	merged.ForEach(func(j int, c fr.Element) {
+		padForm = append(padForm, whir.Term{Coef: c, Index: 4*rows[j] + 3, AtIndex: true})
+	})
 	if len(padForm) == 0 {
 		return nil, nil, ErrInvalidProof
 	}
@@ -490,12 +493,14 @@ func proveWires(pk *ProvingKey, public []fr.Element, wires [4][]fr.Element) (*Pr
 	if err != nil {
 		return nil, err
 	}
-	proof := &Proof{PIOP: p, Values: whir.Evaluations(committed, forms)}
+	// the weight tables of the forms are built once, for the values and the opening
+	weights := whir.Weights(forms, 1<<params.NumVars)
+	proof := &Proof{PIOP: p, Values: whir.EvaluationsWeighted(committed, forms, weights)}
 	mask := <-maskCh
 	if mask.err != nil {
 		return nil, mask.err
 	}
-	if proof.Opening, err = whir.OpenBatchWithMask(tr, params, committed, forms, proof.Values, mask.c); err != nil {
+	if proof.Opening, err = whir.OpenBatchWithMaskWeighted(tr, params, committed, forms, weights, proof.Values, mask.c); err != nil {
 		return nil, err
 	}
 
