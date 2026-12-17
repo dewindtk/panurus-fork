@@ -67,6 +67,12 @@ type Index struct {
 	Sigma              polynomial.MultiLin // s_σ, 2^(μ+2) entries
 	Digest             [sha256.Size]byte   // binds everything above
 
+	// Plain runs the protocol without zero knowledge: no pad, messages in
+	// clear, no linearization (cbip.NewPlainTape). It is not part of the
+	// circuit digest; the commitment layer binds it in its own key digest.
+	// For measurement only.
+	Plain bool
+
 	perm []int // σ on the 4n slots, kept for tests
 }
 
@@ -241,6 +247,12 @@ func (idx *Index) RandomSlots() []int {
 // Wires builds the four wire columns from the solver's L, R, O vectors: the
 // used rows are copied, all other slots are drawn at random.
 func (idx *Index) Wires(l, r, o []fr.Element) ([4][]fr.Element, error) {
+	return idx.wires(l, r, o, !idx.Plain)
+}
+
+// wires builds the wire columns; with blind set, the random rows and the
+// fourth column are filled with random values, otherwise they stay zero.
+func (idx *Index) wires(l, r, o []fr.Element, blind bool) ([4][]fr.Element, error) {
 	n := 1 << idx.NumVars
 	var w [4][]fr.Element
 	if len(l) < idx.Used || len(r) < idx.Used || len(o) < idx.Used {
@@ -251,6 +263,9 @@ func (idx *Index) Wires(l, r, o []fr.Element) ([4][]fr.Element, error) {
 		copy(w[c], src[:idx.Used])
 	}
 	w[3] = make([]fr.Element, n)
+	if !blind {
+		return w, nil
+	}
 	slots := append(idx.RandomSlots(), idx.PadSlots()...)
 	vals := make([]fr.Element, len(slots))
 	if err := rnd.Fill(vals); err != nil {

@@ -92,12 +92,12 @@ func curveGenerators(curve ecc.ID) (generatorCoords, error) {
 }
 
 // csBuilder returns the appropriate constraint system builder for the
-// given proof system: r1cs.NewBuilder for groth16, scs.NewBuilder for plonk, plonkfri and hyperplonk.
+// given proof system: r1cs.NewBuilder for groth16, scs.NewBuilder for plonk, plonkfri and the hyperplonk variants.
 func csBuilder(proofSystem string) (frontend.NewBuilder, error) {
 	switch proofSystem {
 	case "groth16":
 		return r1cs.NewBuilder, nil
-	case "plonk", "plonkfri", "hyperplonk":
+	case "plonk", "plonkfri", "hyperplonk", "hyperplonk-nozk":
 		return scs.NewBuilder, nil
 	default:
 		return nil, errors.Errorf("setup: unsupported proof system %q", proofSystem)

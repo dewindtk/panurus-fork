@@ -172,14 +172,27 @@ func run(tr sumcheck.Challenger, tape *cbip.Tape, numVars int, proof *Proof, s s
 	}
 
 	// --- linearization of the layer products
-	switch x := s.(type) {
-	case *proverSide:
-		proof.Lin, err = cbip.ProveLinearization(tr, tape, x.mult[0], x.mult[1], x.mult[2])
-	case *verifierSide:
-		err = cbip.VerifyLinearization(tr, tape, &x.cs, proof.Lin)
-	}
-	if err != nil {
-		return err
+	if tape.Plain() {
+		// without a pad every value is known to the verifier: the products
+		// and the linear checks are checked directly
+		if v, ok := s.(*verifierSide); ok {
+			if err := v.cs.CheckPlain(); err != nil {
+				return err
+			}
+			if len(proof.Lin.Quotient) != 0 || !proof.Lin.V.IsZero() {
+				return ErrProofShape
+			}
+		}
+	} else {
+		switch x := s.(type) {
+		case *proverSide:
+			proof.Lin, err = cbip.ProveLinearization(tr, tape, x.mult[0], x.mult[1], x.mult[2])
+		case *verifierSide:
+			err = cbip.VerifyLinearization(tr, tape, &x.cs, proof.Lin)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	if tape.Err() != nil {
 		return tape.Err()

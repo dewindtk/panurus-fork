@@ -25,7 +25,7 @@ func testIdemixKeys() []*pp.IdemixIssuerPublicKey {
 }
 
 func TestGeneratePublicParams(t *testing.T) {
-	for _, ps := range []string{setup.ProofSystemGroth16, setup.ProofSystemPlonk, setup.ProofSystemPlonkFRI, setup.ProofSystemHyperPlonk} {
+	for _, ps := range []string{setup.ProofSystemGroth16, setup.ProofSystemPlonk, setup.ProofSystemPlonkFRI, setup.ProofSystemHyperPlonk, setup.ProofSystemHyperPlonkNoZK} {
 		t.Run("success_"+ps, func(t *testing.T) {
 			p, err := setup.GeneratePublicParams(setup.GenerateOptions{
 				Version:                2,
@@ -87,6 +87,7 @@ func TestGeneratePublicParams(t *testing.T) {
 		{"unknown_proof_system", setup.GenerateOptions{ProofSystem: "stark", Curve: ecc.BN254, MaxBits: 8, IdemixIssuerPublicKeys: testIdemixKeys()}, "unsupported proof system"},
 		{"plonkfri_bls12_381", setup.GenerateOptions{ProofSystem: setup.ProofSystemPlonkFRI, Curve: ecc.BLS12_381, MaxBits: 8, IdemixIssuerPublicKeys: testIdemixKeys()}, "supports only Curve"},
 		{"hyperplonk_bls12_381", setup.GenerateOptions{ProofSystem: setup.ProofSystemHyperPlonk, Curve: ecc.BLS12_381, MaxBits: 8, IdemixIssuerPublicKeys: testIdemixKeys()}, "supports only Curve"},
+		{"hyperplonk_nozk_bls12_381", setup.GenerateOptions{ProofSystem: setup.ProofSystemHyperPlonkNoZK, Curve: ecc.BLS12_381, MaxBits: 8, IdemixIssuerPublicKeys: testIdemixKeys()}, "supports only Curve"},
 		{"unsupported_curve", setup.GenerateOptions{Curve: ecc.BW6_761, MaxBits: 8, IdemixIssuerPublicKeys: testIdemixKeys()}, "unsupported Curve"},
 		{"maxbits_too_large", setup.GenerateOptions{Curve: ecc.BN254, MaxBits: params.MaxAllowedBits + 1, IdemixIssuerPublicKeys: testIdemixKeys()}, "at most"},
 		{"maxbits_negative", setup.GenerateOptions{Curve: ecc.BN254, MaxBits: -1, IdemixIssuerPublicKeys: testIdemixKeys()}, "must be positive"},
@@ -103,7 +104,7 @@ func TestGeneratePublicParams(t *testing.T) {
 }
 
 func TestParseProofSystem(t *testing.T) {
-	for in, want := range map[string]string{"groth16": "groth16", "PLONK": "plonk", " PlonkFRI ": "plonkfri", "HyperPlonk": "hyperplonk"} {
+	for in, want := range map[string]string{"groth16": "groth16", "PLONK": "plonk", " PlonkFRI ": "plonkfri", "HyperPlonk": "hyperplonk", "HyperPlonk-NoZK": "hyperplonk-nozk"} {
 		got, err := setup.ParseProofSystem(in)
 		require.NoError(t, err, in)
 		assert.Equal(t, want, got)

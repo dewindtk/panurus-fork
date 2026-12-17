@@ -405,26 +405,28 @@ func OpenBatchWithMaskWeighted(tr Transcript, p Params, cs []*Committed, forms [
 	if cm == nil || len(cm.tables) != 1 || cm.salts == nil || len(cm.tables[0]) != 1<<p.NumVars {
 		return nil, errors.New("whir: the mask must be one salted polynomial of full size")
 	}
-	mask := cm.tables[0]
-	var tablesIn []polynomial.MultiLin
-	roots := make([]Digest, len(cs))
-	for i, c := range cs {
-		tablesIn = append(tablesIn, c.tables...)
-		roots[i] = c.Root
-	}
-	if err := checkShape(p, len(tablesIn), forms, values); err != nil {
-		return nil, err
-	}
-	bindStatement(tr, roots, forms, values)
 
-	// the mask polynomial: uniform, committed with salted leaves, with an
-	// out-of-domain sample of its own; it joins the batch as last polynomial
-	proof := &Proof{}
+	return openBatch(tr, p, cs, forms, ws, values, cm)
+}
+
+// OpenBatchPlain is OpenBatchWithMaskWeighted without a mask polynomial: the
+// opening is not zero-knowledge (it reveals combinations of the committed
+// polynomials). The proof has no mask root, values or out-of-domain values;
+// check it with VerifyBatchPlain. For measurement only.
+func OpenBatchPlain(tr Transcript, p Params, cs []*Committed, forms []Form, ws []polynomial.MultiLin, values [][]fr.Element) (*Proof, error) {
+	return openBatch(tr, p, cs, forms, ws, values, nil)
+}
+
+// addMask adds the mask polynomial to a batch being opened: uniform,
+// committed with salted leaves, with an out-of-domain sample of its own; it
+// joins the batch as last polynomial.
+func addMask(
+	tr Transcript, p Params, proof *Proof, cm *Committed,
+	tablesIn []polynomial.MultiLin, cs []*Committed, forms []Form, ws []polynomial.MultiLin, values [][]fr.Element,
+) ([]polynomial.MultiLin, []*Committed, []Form, []polynomial.MultiLin, [][]fr.Element) {
+	mask := cm.tables[0]
 	proof.MaskRoot = cm.Root
 	tr.Append("whir/mask", cm.Root[:])
-	if ws == nil {
-		ws = Weights(forms, 1<<p.NumVars)
-	}
 	forms = append(append([]Form(nil), forms...), At(pow(tr.Challenge("whir/mask/ood"), p.NumVars)))
 	ws = append(append([]polynomial.MultiLin(nil), ws...), forms[len(forms)-1].weight(1<<p.NumVars))
 	last := len(forms) - 1
@@ -437,6 +439,30 @@ func OpenBatchWithMaskWeighted(tr Transcript, p Params, cs []*Committed, forms [
 	tr.AppendElements("whir/mask/ood/values", proof.MaskOOD...)
 	tablesIn = append(tablesIn, mask)
 	cs = append(append([]*Committed(nil), cs...), cm)
+
+	return tablesIn, cs, forms, ws, values
+}
+
+// openBatch opens the batch, with the mask cm unless it is nil.
+func openBatch(tr Transcript, p Params, cs []*Committed, forms []Form, ws []polynomial.MultiLin, values [][]fr.Element, cm *Committed) (*Proof, error) {
+	var tablesIn []polynomial.MultiLin
+	roots := make([]Digest, len(cs))
+	for i, c := range cs {
+		tablesIn = append(tablesIn, c.tables...)
+		roots[i] = c.Root
+	}
+	if err := checkShape(p, len(tablesIn), forms, values); err != nil {
+		return nil, err
+	}
+	bindStatement(tr, roots, forms, values)
+
+	proof := &Proof{}
+	if ws == nil {
+		ws = Weights(forms, 1<<p.NumVars)
+	}
+	if cm != nil {
+		tablesIn, cs, forms, ws, _ = addMask(tr, p, proof, cm, tablesIn, cs, forms, ws, values)
+	}
 
 	// virtual polynomial ĝ = Σ_j γ^j·f̂_j (Construction 7.4)
 	batch := powers(tr.Challenge("whir/batch"), len(tablesIn))
@@ -791,7 +817,12 @@ func Verify(tr Transcript, p Params, root Digest, claims []Claim, proof *Proof) 
 // values[j][k]. salted[i] says whether commitment i was made with
 // CommitSalted.
 func VerifyBatch(tr Transcript, p Params, roots []Digest, nbPolys []int, salted []bool, forms []Form, values [][]fr.Element, proof *Proof) error {
-	return verifyBatch(tr, p, roots, nbPolys, salted, forms, values, proof, nil)
+	return verifyBatch(tr, p, roots, nbPolys, salted, forms, values, proof, nil, true)
+}
+
+// VerifyBatchPlain checks a proof made by OpenBatchPlain (no mask).
+func VerifyBatchPlain(tr Transcript, p Params, roots []Digest, nbPolys []int, salted []bool, forms []Form, values [][]fr.Element, proof *Proof) error {
+	return verifyBatch(tr, p, roots, nbPolys, salted, forms, values, proof, nil, false)
 }
 
 // Revealed describes what an accepted opening shows of the committed words
@@ -806,33 +837,13 @@ type Revealed struct {
 // Reveal verifies the proof like VerifyBatch and reports what it revealed.
 func Reveal(tr Transcript, p Params, roots []Digest, nbPolys []int, salted []bool, forms []Form, values [][]fr.Element, proof *Proof) (Revealed, error) {
 	var r Revealed
-	err := verifyBatch(tr, p, roots, nbPolys, salted, forms, values, proof, &r)
+	err := verifyBatch(tr, p, roots, nbPolys, salted, forms, values, proof, &r, true)
 
 	return r, err
 }
 
-func verifyBatch(tr Transcript, p Params, roots []Digest, nbPolys []int, salted []bool, forms []Form, values [][]fr.Element, proof *Proof, rec *Revealed) error {
-	total := 0
-	for _, n := range nbPolys {
-		if n < 1 {
-			return errors.New("whir: a commitment holds at least one polynomial")
-		}
-		total += n
-	}
-	if len(roots) != len(nbPolys) || len(salted) != len(roots) {
-		return errors.New("whir: one polynomial count and one salt flag per commitment")
-	}
-	if err := checkShape(p, total, forms, values); err != nil {
-		return err
-	}
-	if proof == nil || len(proof.Rounds) != len(p.Rounds)-1 || len(proof.Final) != 1<<p.FinalVars || len(proof.Initial) != p.Rounds[0].Fold {
-		return ErrProofShape
-	}
-	if len(proof.MaskValues) != len(forms)+1 || len(proof.MaskOOD) != total {
-		return ErrProofShape
-	}
-	bindStatement(tr, roots, forms, values)
-
+// verifyAddMask is the verifier's side of addMask.
+func verifyAddMask(tr Transcript, p Params, proof *Proof, rec *Revealed, roots []Digest, nbPolys []int, salted []bool, forms []Form, values [][]fr.Element, total int) ([]Digest, []int, []bool, []Form, [][]fr.Element, int) {
 	// the mask polynomial joins the batch: one more commitment, one more
 	// form (its out-of-domain point), one more row and column of values
 	tr.Append("whir/mask", proof.MaskRoot[:])
@@ -851,6 +862,37 @@ func verifyBatch(tr Transcript, p Params, roots []Digest, nbPolys []int, salted 
 	nbPolys = append(append([]int(nil), nbPolys...), 1)
 	salted = append(append([]bool(nil), salted...), true)
 	total++
+
+	return roots, nbPolys, salted, forms, values, total
+}
+
+func verifyBatch(tr Transcript, p Params, roots []Digest, nbPolys []int, salted []bool, forms []Form, values [][]fr.Element, proof *Proof, rec *Revealed, masked bool) error {
+	total := 0
+	for _, n := range nbPolys {
+		if n < 1 {
+			return errors.New("whir: a commitment holds at least one polynomial")
+		}
+		total += n
+	}
+	if len(roots) != len(nbPolys) || len(salted) != len(roots) {
+		return errors.New("whir: one polynomial count and one salt flag per commitment")
+	}
+	if err := checkShape(p, total, forms, values); err != nil {
+		return err
+	}
+	if proof == nil || len(proof.Rounds) != len(p.Rounds)-1 || len(proof.Final) != 1<<p.FinalVars || len(proof.Initial) != p.Rounds[0].Fold {
+		return ErrProofShape
+	}
+	if masked && (len(proof.MaskValues) != len(forms)+1 || len(proof.MaskOOD) != total) {
+		return ErrProofShape
+	}
+	if !masked && (len(proof.MaskValues) != 0 || len(proof.MaskOOD) != 0 || proof.MaskRoot != (Digest{})) {
+		return ErrProofShape
+	}
+	bindStatement(tr, roots, forms, values)
+	if masked {
+		roots, nbPolys, salted, forms, values, total = verifyAddMask(tr, p, proof, rec, roots, nbPolys, salted, forms, values, total)
+	}
 
 	batch := powers(tr.Challenge("whir/batch"), total)
 	combine := powers(tr.Challenge("whir/combine"), len(forms))

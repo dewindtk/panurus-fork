@@ -181,14 +181,14 @@ func newLargerFixture(tb testing.TB, regime Regime) fixture {
 	return newFixtureFor(tb, regime, &chain{N: 100}, &chain{N: 100, X: 3, Out: chainValue(3, 100)})
 }
 
-func newFixtureFor(tb testing.TB, regime Regime, circuit, assignment frontend.Circuit) fixture {
+func newFixtureFor(tb testing.TB, regime Regime, circuit, assignment frontend.Circuit, opts ...SetupOption) fixture {
 	tb.Helper()
 	ccs, err := frontend.Compile(ecc.BN254.ScalarField(), scs.NewBuilder, circuit)
 	if err != nil {
 		tb.Fatal(err)
 	}
 	spr := ccs.(*cs.SparseR1CS)
-	pk, vk, err := Setup(spr, regime)
+	pk, vk, err := Setup(spr, regime, opts...)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -482,7 +482,7 @@ func TestRevealedValuesOfWAreUniform(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		forms, _, err := statement(claims, linear, tr.Challenge("constraints"), f.vk.NumVars)
+		forms, _, err := statement(claims, linear, tr.Challenge("constraints"), f.vk.NumVars, false)
 		if err != nil {
 			t.Fatal(err)
 		}

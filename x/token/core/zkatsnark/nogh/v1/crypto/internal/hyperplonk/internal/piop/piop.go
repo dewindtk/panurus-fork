@@ -187,6 +187,9 @@ func ProveWires(idx *Index, public []fr.Element, wires [4][]fr.Element, commit C
 		pad[j] = wires[3][r]
 	}
 	tape := cbip.NewProverTape(pad)
+	if idx.Plain {
+		tape = cbip.NewPlainTape()
+	}
 	if err := run(tr, tape, idx.NumVars, proof, &proverSide{idx: idx, w: w, pi: pi, cheat: testCheat}); err != nil {
 		return nil, nil, nil, err
 	}
@@ -211,6 +214,9 @@ func Verify(idx *Index, public []fr.Element, proof *Proof) ([]Claim, []cbip.Affi
 
 	v := &verifierSide{public: public}
 	tape := cbip.NewVerifierTape(PadSize(idx.NumVars))
+	if idx.Plain {
+		tape = cbip.NewPlainTape()
+	}
 	if err := run(tr, tape, idx.NumVars, proof, v); err != nil {
 		return nil, nil, nil, err
 	}

@@ -204,7 +204,7 @@ func (r *reader) header(magic [4]byte) {
 func (vk *VerifyingKey) write(w *writer) {
 	w.u32(vk.NumVars)
 	w.u32(vk.NbPublic)
-	w.u32(int(vk.Regime))
+	w.u32(vk.mode())
 	w.bytes(vk.Circuit[:])
 	w.bytes(vk.Root[:])
 }
@@ -212,7 +212,11 @@ func (vk *VerifyingKey) write(w *writer) {
 func (vk *VerifyingKey) read(r *reader) {
 	vk.NumVars = r.u32(MaxLogSize)
 	vk.NbPublic = r.u32(1 << MaxLogSize)
-	vk.Regime = Regime(r.u32(int(Johnson)))
+	mode := r.u32(int(Johnson) | flagNoZK)
+	vk.Regime, vk.NoZK = Regime(mode&^flagNoZK), mode&flagNoZK != 0
+	if r.err == nil && vk.Regime > Johnson {
+		r.fail("unknown regime")
+	}
 	r.bytes(vk.Circuit[:])
 	r.bytes(vk.Root[:])
 	if r.err == nil && vk.NbPublic > 1<<vk.NumVars {
@@ -299,6 +303,7 @@ func (pk *ProvingKey) ReadFrom(in io.Reader) (int64, error) {
 		return r.n, errors.Errorf("%w: tables do not match the commitment", ErrInvalidKey)
 	}
 	idx.Digest = vk.Digest
+	idx.Plain = vk.NoZK
 	*pk = *p
 
 	return r.n, nil

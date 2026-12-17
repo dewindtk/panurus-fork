@@ -86,6 +86,9 @@ func (b *hyperPlonkBackend) NewProvingKey(raw []byte) (*ProvingKey, error) {
 	if err := readFromExact(pk, raw); err != nil {
 		return nil, errors.Wrapf(err, "hyperplonk backend: proving key deserialization")
 	}
+	if pk.Vk.NoZK {
+		return nil, errors.New("hyperplonk backend: proving key has zero knowledge switched off (hyperplonk-nozk)")
+	}
 
 	return &ProvingKey{system: systemHyperPlonk, curve: b.curve, key: pk}, nil
 }
@@ -95,6 +98,9 @@ func (b *hyperPlonkBackend) NewVerifyingKey(raw []byte) (*VerifyingKey, error) {
 	vk := &hyperplonk.VerifyingKey{}
 	if err := readFromExact(vk, raw); err != nil {
 		return nil, errors.Wrapf(err, "hyperplonk backend: verifying key deserialization")
+	}
+	if vk.NoZK {
+		return nil, errors.New("hyperplonk backend: verifying key has zero knowledge switched off (hyperplonk-nozk)")
 	}
 
 	return &VerifyingKey{system: systemHyperPlonk, curve: b.curve, key: vk}, nil

@@ -84,7 +84,9 @@
 //     denominators are cached (sumcheck.Lagrange), the prover builds the
 //     weight tables of the opening's forms once (whir.Weights) and hashes
 //     Merkle leaves straight from the codewords. The test-only helpers
-//     whir.newMerkleTree and whir.leaves moved to whir_test.go.
+//     whir.newMerkleTree and whir.leaves moved to whir_test.go;
+//   - the switch WithoutZeroKnowledge (fork commit da841336), used by the
+//     hyperplonk-nozk proof system for measurement.
 //
 // # Security status
 //
@@ -154,9 +156,12 @@ type VerifyingKey struct {
 	NumVars  int // μ: the circuit has 2^μ rows
 	NbPublic int
 	Regime   Regime
-	Circuit  [sha256.Size]byte // hash of the preprocessed tables
-	Root     whir.Digest       // commitment to Q and S
-	Digest   [sha256.Size]byte // binds all fields above; derived, not serialized
+	// NoZK switches zero knowledge off (WithoutZeroKnowledge): proofs then
+	// reveal information about the witness. For measurement only.
+	NoZK    bool
+	Circuit [sha256.Size]byte // hash of the preprocessed tables
+	Root    whir.Digest       // commitment to Q and S
+	Digest  [sha256.Size]byte // binds all fields above; derived, not serialized
 }
 
 // NbPublicWitness returns the number of public inputs the verifier expects.
@@ -196,7 +201,7 @@ func (vk *VerifyingKey) digest() [sha256.Size]byte {
 	h := sha256.New()
 	h.Write([]byte("gnark/hyperplonk/bn254/vk/v7"))
 	var hdr [48]byte
-	for i, v := range []int{vk.NumVars, vk.NbPublic, int(vk.Regime), logInvRate, folding, securityBits} {
+	for i, v := range []int{vk.NumVars, vk.NbPublic, vk.mode(), logInvRate, folding, securityBits} {
 		binary.BigEndian.PutUint64(hdr[8*i:], uint64(v)) //nolint:gosec // non-negative and bounded by the circuit size
 	}
 	h.Write(hdr[:])
@@ -208,9 +213,23 @@ func (vk *VerifyingKey) digest() [sha256.Size]byte {
 	return d
 }
 
+// flagNoZK marks a key without zero knowledge in the regime field of the
+// encoding and of the digest; keys with zero knowledge are encoded as before.
+const flagNoZK = 1 << 8
+
+// mode is the regime, with flagNoZK set for a key without zero knowledge.
+func (vk *VerifyingKey) mode() int {
+	m := int(vk.Regime)
+	if vk.NoZK {
+		m |= flagNoZK
+	}
+
+	return m
+}
+
 // index is the statement as the PIOP verifier sees it.
 func (vk *VerifyingKey) index() *piop.Index {
-	return &piop.Index{NumVars: vk.NumVars, NbPublic: vk.NbPublic, Digest: vk.Digest}
+	return &piop.Index{NumVars: vk.NumVars, NbPublic: vk.NbPublic, Digest: vk.Digest, Plain: vk.NoZK}
 }
 
 // Blinding of W (zero-knowledge encoding: ePrint 2026/391, Prop. 3.19;
@@ -265,9 +284,26 @@ func rotatePoint(p []fr.Element) []fr.Element {
 	return append(out, p[0], p[1])
 }
 
+// SetupOption modifies Setup.
+type SetupOption func(*setupConfig)
+
+type setupConfig struct{ noZK bool }
+
+// WithoutZeroKnowledge makes Setup produce keys for proofs WITHOUT zero
+// knowledge: no pad, sumcheck messages in clear, no linearization, no mask
+// polynomial and no salts in the opening, no random rows. The circuit is
+// laid out as with zero knowledge, so both modes can be compared on the same
+// index. Proofs are sound but reveal information about the witness; this is
+// for measuring the cost of zero knowledge only.
+func WithoutZeroKnowledge() SetupOption { return func(c *setupConfig) { c.noZK = true } }
+
 // Setup preprocesses the circuit. There is no trusted setup: everything is
 // derived from the circuit, and the verifying key can be recomputed by anyone.
-func Setup(spr *cs.SparseR1CS, regime Regime) (*ProvingKey, *VerifyingKey, error) {
+func Setup(spr *cs.SparseR1CS, regime Regime, opts ...SetupOption) (*ProvingKey, *VerifyingKey, error) {
+	var cfg setupConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
 	rows, err := minRows(regime)
 	if err != nil {
 		return nil, nil, err
@@ -276,7 +312,8 @@ func Setup(spr *cs.SparseR1CS, regime Regime) (*ProvingKey, *VerifyingKey, error
 	if err != nil {
 		return nil, nil, err
 	}
-	vk := &VerifyingKey{NumVars: idx.NumVars, NbPublic: idx.NbPublic, Regime: regime, Circuit: idx.Digest}
+	vk := &VerifyingKey{NumVars: idx.NumVars, NbPublic: idx.NbPublic, Regime: regime, NoZK: cfg.noZK, Circuit: idx.Digest}
+	idx.Plain = cfg.noZK
 	pk := &ProvingKey{Vk: vk, index: idx}
 	if err := pk.commit(); err != nil {
 		return nil, nil, err
@@ -326,7 +363,7 @@ type claimRef struct {
 	value      fr.Element
 }
 
-func statement(claims []piop.Claim, linear []cbip.Affine, rho fr.Element, numVars int) ([]whir.Form, []claimRef, error) {
+func statement(claims []piop.Claim, linear []cbip.Affine, rho fr.Element, numVars int, plain bool) ([]whir.Form, []claimRef, error) {
 	m := numVars + 2
 	var zero fr.Element
 	bit := func(b int) fr.Element {
@@ -380,6 +417,13 @@ func statement(claims []piop.Claim, linear []cbip.Affine, rho fr.Element, numVar
 		refs = append(refs, claimRef{poly, k, c.Value})
 	}
 	forms := whir.Points(points)
+	if plain { // no pad: the PIOP checked its constraints itself
+		if len(linear) != 0 {
+			return nil, nil, ErrInvalidProof
+		}
+
+		return forms, refs, nil
+	}
 
 	// the merged pad constraint
 	if len(linear) == 0 {
@@ -446,24 +490,30 @@ func proveWires(pk *ProvingKey, public []fr.Element, wires [4][]fr.Element) (*Pr
 	// the mask of the opening is independent of everything else: sample it
 	// now and commit to it while the PIOP runs (the commitment draws no
 	// randomness, so the prover's random stream is read by one goroutine)
-	seed, err := whir.SampleMask(params)
-	if err != nil {
-		return nil, err
-	}
 	type maskResult struct {
 		c   *whir.Committed
 		err error
 	}
 	maskCh := make(chan maskResult, 1)
-	go func() {
-		c, err := seed.Commit(params)
-		maskCh <- maskResult{c, err}
-	}()
+	if !pk.Vk.NoZK {
+		seed, err := whir.SampleMask(params)
+		if err != nil {
+			return nil, err
+		}
+		go func() {
+			c, err := seed.Commit(params)
+			maskCh <- maskResult{c, err}
+		}()
+	}
 	// the PIOP commits to w (μ+2 variables, column first); it is committed
 	// with the column last, at its natural size, with salted leaves
 	commit := func(t polynomial.MultiLin) piop.Commitment {
 		t = rotate(t)
-		c, err := whir.CommitSalted(params, t)
+		commitW := whir.CommitSalted
+		if pk.Vk.NoZK {
+			commitW = whir.Commit
+		}
+		c, err := commitW(params, t)
 		if err != nil {
 			commitErr = err
 
@@ -489,13 +539,20 @@ func proveWires(pk *ProvingKey, public []fr.Element, wires [4][]fr.Element) (*Pr
 	if err != nil {
 		return nil, err
 	}
-	forms, _, err := statement(claims, linear, tr.Challenge("constraints"), pk.Vk.NumVars)
+	forms, _, err := statement(claims, linear, tr.Challenge("constraints"), pk.Vk.NumVars, pk.Vk.NoZK)
 	if err != nil {
 		return nil, err
 	}
 	// the weight tables of the forms are built once, for the values and the opening
 	weights := whir.Weights(forms, 1<<params.NumVars)
 	proof := &Proof{PIOP: p, Values: whir.EvaluationsWeighted(committed, forms, weights)}
+	if pk.Vk.NoZK {
+		if proof.Opening, err = whir.OpenBatchPlain(tr, params, committed, forms, weights, proof.Values); err != nil {
+			return nil, err
+		}
+
+		return proof, nil
+	}
 	mask := <-maskCh
 	if mask.err != nil {
 		return nil, mask.err
@@ -520,7 +577,7 @@ func Verify(proof *Proof, vk *VerifyingKey, public fr.Vector) error {
 	if err != nil {
 		return err
 	}
-	forms, refs, err := statement(claims, linear, tr.Challenge("constraints"), vk.NumVars)
+	forms, refs, err := statement(claims, linear, tr.Challenge("constraints"), vk.NumVars, vk.NoZK)
 	if err != nil {
 		return err
 	}
@@ -537,7 +594,7 @@ func Verify(proof *Proof, vk *VerifyingKey, public fr.Vector) error {
 	// the merged constraint must hold for the committed pad
 	for i, r := range refs {
 		if !proof.Values[r.poly][r.form].Equal(&r.value) {
-			if i == len(refs)-1 {
+			if i == len(refs)-1 && !vk.NoZK {
 				return ErrConstraint
 			}
 
@@ -547,6 +604,9 @@ func Verify(proof *Proof, vk *VerifyingKey, public fr.Vector) error {
 	roots := make([]whir.Digest, 2)
 	roots[0] = vk.Root
 	copy(roots[1][:], proof.PIOP.WCommit)
+	if vk.NoZK {
+		return whir.VerifyBatchPlain(tr, params, roots, []int{3, 1}, []bool{false, false}, forms, proof.Values, proof.Opening)
+	}
 
 	return whir.VerifyBatch(tr, params, roots, []int{3, 1}, []bool{false, true}, forms, proof.Values, proof.Opening)
 }

@@ -161,10 +161,11 @@ var ErrTape = errors.New("cbip: pad exhausted")
 // Tape hands out pad coordinates in order. Prover and verifier run the same
 // protocol code path, so they consume the same indices.
 type Tape struct {
-	pad  []fr.Element // prover only
-	size int
-	next int
-	err  error
+	pad   []fr.Element // prover only
+	size  int
+	next  int
+	err   error
+	plain bool
 }
 
 // NewProverTape returns a tape over the pad t.
@@ -172,6 +173,15 @@ func NewProverTape(pad []fr.Element) *Tape { return &Tape{pad: pad, size: len(pa
 
 // NewVerifierTape returns a tape for a pad of the given length.
 func NewVerifierTape(size int) *Tape { return &Tape{size: size} }
+
+// NewPlainTape returns a tape without a pad, for running the protocol
+// without zero knowledge: messages are sent in clear (Mask is the identity)
+// and the verifier's maps are constants (Unmask has no pad term). Prover and
+// verifier both use it. It is for measurement and is NOT zero-knowledge.
+func NewPlainTape() *Tape { return &Tape{plain: true} }
+
+// Plain reports whether the tape has no pad (see NewPlainTape).
+func (tp *Tape) Plain() bool { return tp.plain }
 
 // Size is the pad length τ.
 func (tp *Tape) Size() int { return tp.size }
@@ -182,7 +192,11 @@ func (tp *Tape) Used() int { return tp.next }
 // Err reports whether the pad was exhausted.
 func (tp *Tape) Err() error { return tp.err }
 
+// index returns the next pad coordinate, or −1 for a plain tape.
 func (tp *Tape) index() int {
+	if tp.plain {
+		return -1
+	}
 	if tp.next >= tp.size {
 		tp.err = ErrTape
 
@@ -199,6 +213,9 @@ func (tp *Tape) Mask(m fr.Element) fr.Element {
 	if tp.err != nil {
 		return fr.Element{}
 	}
+	if i < 0 {
+		return m
+	}
 	m.Add(&m, &tp.pad[i])
 
 	return m
@@ -209,7 +226,7 @@ func (tp *Tape) Mask(m fr.Element) fr.Element {
 func (tp *Tape) Unmask(masked fr.Element) Affine {
 	a := Constant(masked, tp.size)
 	i := tp.index()
-	if tp.err == nil {
+	if tp.err == nil && i >= 0 {
 		a.Idx, a.Coef = []int{i}, []fr.Element{minusOne}
 	}
 
@@ -221,7 +238,7 @@ func (tp *Tape) Unmask(masked fr.Element) Affine {
 func (tp *Tape) Fresh() Affine {
 	a := Constant(fr.Element{}, tp.size)
 	i := tp.index()
-	if tp.err == nil {
+	if tp.err == nil && i >= 0 {
 		a.Idx, a.Coef = []int{i}, []fr.Element{one}
 	}
 
@@ -231,11 +248,38 @@ func (tp *Tape) Fresh() Affine {
 // Take is the prover's counterpart of Fresh: it returns t_i.
 func (tp *Tape) Take() fr.Element {
 	i := tp.index()
-	if tp.err != nil {
+	if tp.err != nil || i < 0 {
 		return fr.Element{}
 	}
 
 	return tp.pad[i]
+}
+
+// ErrPlainCheck is returned when a check of a run without pad fails.
+var ErrPlainCheck = errors.New("cbip: a check of the protocol failed")
+
+// CheckPlain checks the constraints of a run with a plain tape, where every
+// map is a constant: each linear constraint must be 0 and each product must
+// hold. On success the constraints are cleared.
+func (cs *Constraints) CheckPlain() error {
+	for _, l := range cs.Linear {
+		if len(l.Idx) != 0 || !l.C.IsZero() {
+			return ErrPlainCheck
+		}
+	}
+	var p fr.Element
+	for _, m := range cs.Mult {
+		if len(m[0].Idx)+len(m[1].Idx)+len(m[2].Idx) != 0 {
+			return ErrPlainCheck
+		}
+		p.Mul(&m[0].C, &m[1].C)
+		if !p.Equal(&m[2].C) {
+			return ErrPlainCheck
+		}
+	}
+	cs.Linear, cs.Mult = nil, nil
+
+	return nil
 }
 
 // Constraints collects what the verifier's checks have become.
@@ -319,6 +363,9 @@ func VerifyRounds(tr sumcheck.Challenger, tape *Tape, claim Affine, degree int, 
 			// index of the claim, and appending keeps Idx sorted
 			x.Mul(&coef, &masked[j-1])
 			claim.C.Add(&claim.C, &x)
+			if idx[j] < 0 { // plain tape: the message is in clear
+				continue
+			}
 			coef.Neg(&coef)
 			claim.Idx = append(claim.Idx, idx[j])
 			claim.Coef = append(claim.Coef, coef)

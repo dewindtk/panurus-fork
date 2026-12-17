@@ -26,6 +26,7 @@ a single abstraction, `crypto/backend.ProofSystemBackend`
 | `plonk`       | BLS12-381, BN254 | SparseR1CS | universal KZG SRS | ~520 B |
 | `plonkfri`    | BN254 only       | SparseR1CS | none (transparent) | ~841 KiB |
 | `hyperplonk`  | BN254 only       | SparseR1CS | none (transparent) | ~1001 KiB |
+| `hyperplonk-nozk` | BN254 only   | SparseR1CS | none (transparent) | ~838 KiB (not zero-knowledge, measurement only) |
 
 ### `plonkfri`
 
@@ -162,6 +163,28 @@ p.ProofSystem = "hyperplonk"
 p.Curve = ecc.BN254
 p, err := setup.SetupAll(p)
 ```
+
+### `hyperplonk-nozk`
+
+`hyperplonk-nozk` is `hyperplonk` with the zero-knowledge layer switched off. **It does not hide the witness**: a proof
+reveals information about token amounts, owners and blinding factors. It exists to measure what the zero-knowledge
+layer costs and must not be used to protect real tokens.
+
+It uses the same code as `hyperplonk`, with keys made by `Setup(…, WithoutZeroKnowledge())`
+(`crypto/internal/hyperplonk/bn254`): no pad and no masking of the PIOP messages, no linearization, no random rows, an
+unsalted commitment to the wires and no mask polynomial in the opening. The mode is stored in the keys and bound into
+their digest; each of the two backends rejects the other's keys, and a proof of one mode does not verify under a key
+of the other. Everything else (BN254 only, SparseR1CS, transparent setup, resource limits) is as for `hyperplonk`.
+
+Measured on the same 2^14-row circuit as the `hyperplonk` table above:
+
+| | Proof | Prove | Verify |
+|---|---|---|---|
+| `hyperplonk`      | 1001 KiB | 108 ms | 4.1 ms |
+| `hyperplonk-nozk` | 838 KiB  | 86 ms  | 3.0 ms |
+
+Select it with `p.ProofSystem = "hyperplonk-nozk"`, or with `-proof_system=hyperplonk-nozk` in the validator
+benchmarks.
 
 ## Ownership Authorization
 
@@ -860,8 +883,8 @@ tokengen gen zkatsnark.v1 \
 | `-i`, `--idemix` | (required) | Idemix MSP directories, one or more; wallets prefer earlier keys |
 | `-s`, `--issuers` | none | Issuer MSP directories (X.509) |
 | `-a`, `--auditors` | none | Auditor MSP directories (X.509) |
-| `-p`, `--proof-system` | `groth16` | `groth16`, `plonk`, `plonkfri` or `hyperplonk` |
-| `-c`, `--curve` | `bls12_381` | `bn254` or `bls12_381` (`plonkfri` and `hyperplonk` need `bn254`) |
+| `-p`, `--proof-system` | `groth16` | `groth16`, `plonk`, `plonkfri`, `hyperplonk` or `hyperplonk-nozk` (not zero-knowledge) |
+| `-c`, `--curve` | `bls12_381` | `bn254` or `bls12_381` (`plonkfri` and the `hyperplonk` variants need `bn254`) |
 | `-b`, `--bits` | `64` | `MaxBits`, the bit length of a token value (`1..64`); it shapes the circuits |
 | `--precision` | `0` (= `--bits`) | Token quantity precision, at most `--bits` |
 | `-l`, `--lazer` | none | Lazer issuer directories, each with `msp/IssuerPublicKey` (or `IssuerPublicKey`); optional, earlier keys preferred |

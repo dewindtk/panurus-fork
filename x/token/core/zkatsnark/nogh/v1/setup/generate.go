@@ -24,6 +24,9 @@ const (
 	ProofSystemPlonk      = "plonk"
 	ProofSystemPlonkFRI   = "plonkfri"
 	ProofSystemHyperPlonk = "hyperplonk"
+	// ProofSystemHyperPlonkNoZK is hyperplonk with the zero-knowledge layer
+	// off. It does not hide the witness: for measurement only.
+	ProofSystemHyperPlonkNoZK = "hyperplonk-nozk"
 )
 
 // GenerateOptions configures GeneratePublicParams. Zero values fall back to
@@ -114,14 +117,14 @@ func GeneratePublicParams(opts GenerateOptions) (*pp.PublicParams, error) {
 }
 
 // ParseProofSystem normalizes and validates a proof system name
-// (groth16, plonk, plonkfri or hyperplonk, case-insensitive).
+// (groth16, plonk, plonkfri, hyperplonk or hyperplonk-nozk, case-insensitive).
 func ParseProofSystem(s string) (string, error) {
 	ps := strings.ToLower(strings.TrimSpace(s))
 	switch ps {
-	case ProofSystemGroth16, ProofSystemPlonk, ProofSystemPlonkFRI, ProofSystemHyperPlonk:
+	case ProofSystemGroth16, ProofSystemPlonk, ProofSystemPlonkFRI, ProofSystemHyperPlonk, ProofSystemHyperPlonkNoZK:
 		return ps, nil
 	default:
-		return "", errors.Errorf("setup: unsupported proof system [%s], expected one of groth16, plonk, plonkfri, hyperplonk", s)
+		return "", errors.Errorf("setup: unsupported proof system [%s], expected one of groth16, plonk, plonkfri, hyperplonk, hyperplonk-nozk", s)
 	}
 }
 
