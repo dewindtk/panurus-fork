@@ -25,8 +25,8 @@ a single abstraction, `crypto/backend.ProofSystemBackend`
 | `groth16`     | BLS12-381, BN254 | R1CS | per circuit | ~164 B |
 | `plonk`       | BLS12-381, BN254 | SparseR1CS | universal KZG SRS | ~520 B |
 | `plonkfri`    | BN254 only       | SparseR1CS | none (transparent) | ~841 KiB |
-| `hyperplonk`  | BN254 only       | SparseR1CS | none (transparent) | ~1001 KiB |
-| `hyperplonk-nozk` | BN254 only   | SparseR1CS | none (transparent) | ~838 KiB (not zero-knowledge, measurement only) |
+| `hyperplonk`  | BN254 only       | SparseR1CS | none (transparent) | ~890 KiB |
+| `hyperplonk-nozk` | BN254 only   | SparseR1CS | none (transparent) | ~739 KiB (not zero-knowledge, measurement only) |
 
 ### `plonkfri`
 
@@ -141,9 +141,11 @@ externally reviewed**, so treat it as experimental.
   | | Proof | Prove | Verify | Verifying key | Proving key |
   |---|---|---|---|---|---|
   | `plonkfri`   | 841 KiB  | 188 ms | 1.9 ms  | 172 B | ~2.9 MiB |
-  | `hyperplonk` | 1001 KiB | 109 ms | 4.2 ms  | 81 B  | ~4.5 MiB |
+  | `hyperplonk` | 890 KiB  | 103 ms | 4.4 ms  | 81 B  | ~4.5 MiB |
 
-  Proving is about 1.7x faster than `plonkfri`; verifying is about 2.2x slower and proofs about 20 % larger.
+  Proving is about 1.8x faster than `plonkfri`; verifying is about 2.3x slower and proofs about 6 % larger.
+  WHIR runs at rate ρ = 1/4 with folding k = 3 (fork commit `f1a07b99`): against ρ = 1/8, k = 4, measured back to back,
+  proving is about 16 % faster and proofs 11 % smaller at the same 128-bit bound; verifying is unchanged.
 - **Resource limits.** As for `plonkfri`, operators must raise `maxRequestBytes` and `maxActionBytes`; the test
   fixtures use the same limits for both systems (`testutils.ResourceLimitsFor`).
 
@@ -180,8 +182,8 @@ Measured on the same 2^14-row circuit as the `hyperplonk` table above:
 
 | | Proof | Prove | Verify |
 |---|---|---|---|
-| `hyperplonk`      | 1001 KiB | 108 ms | 4.1 ms |
-| `hyperplonk-nozk` | 838 KiB  | 86 ms  | 3.0 ms |
+| `hyperplonk`      | 890 KiB  | 103 ms | 4.4 ms |
+| `hyperplonk-nozk` | 739 KiB  | 85 ms  | 3.4 ms |
 
 Select it with `p.ProofSystem = "hyperplonk-nozk"`, or with `-proof_system=hyperplonk-nozk` in the validator
 benchmarks.
@@ -807,7 +809,7 @@ Each directory contains two files:
 
 - `params.txt`: the base64-encoded serialized public parameters. The proving keys are stripped,
   because validation needs only the verifying keys. This keeps the vectors small (about 10 MiB in total,
-  most of it the plonkfri and hyperplonk proofs, which are about 841 KiB and 1001 KiB each).
+  most of it the plonkfri and hyperplonk proofs, which are about 841 KiB and 890 KiB each).
 - `testdata.json`: one `testutils.TestCase` per fixture, keyed by name. Each case holds:
   - the serialized token request (`req_raw`) and its anchor (`txid`);
   - the request metadata and the audit inputs;

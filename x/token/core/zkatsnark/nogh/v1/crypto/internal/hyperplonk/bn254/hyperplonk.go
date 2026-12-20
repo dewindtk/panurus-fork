@@ -87,6 +87,9 @@
 //     whir.newMerkleTree and whir.leaves moved to whir_test.go;
 //   - the switch WithoutZeroKnowledge (fork commit da841336), used by the
 //     hyperplonk-nozk proof system for measurement.
+//   - WHIR rate ρ = 1/4 and folding k = 3 (fork commit f1a07b99), was
+//     ρ = 1/8, k = 4; the query counts rise so that every error term stays
+//     below 2^−128.
 //
 // # Security status
 //
@@ -115,8 +118,8 @@ import (
 
 // Fixed parameters (docs/hyperplonk/PLAN.md, D1, D7).
 const (
-	logInvRate   = 3   // ρ = 1/8
-	folding      = 4   // k
+	logInvRate   = 2   // ρ = 1/4 (D7: measured best trade-off, PLAN.md)
+	folding      = 3   // k
 	securityBits = 128 // every round-by-round error ≤ 2^−128
 )
 
