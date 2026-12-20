@@ -225,6 +225,101 @@ func addEqs(w polynomial.MultiLin, points [][]fr.Element, coefs []fr.Element) {
 	})
 }
 
+// addPowEqs adds Σ_j coefs[j]·eq(pow(y_j), ·) to the table w (2^m entries)
+// for the domain points y_j = ω^idx[j], ω the generator of order 2^logL,
+// logL > m. These are the query constraints of a WHIR round.
+//
+// One eq table per point costs about t·2^m multiplications for t points.
+// Instead, for any table g with monomial coefficients c = M(g) (the map of
+// encode: hypercube values → coefficients, index = exponent of x),
+//
+//	⟨g, eq(pow(y), ·)⟩ = ĝ(pow(y)) = Σ_e c[e]·y^e = ⟨M(g), [1, y, …, y^(2^m−1)]⟩,
+//
+// so Σ_j coefs[j]·eq(pow(y_j), ·) = Mᵀ(V) with V[e] = Σ_j coefs[j]·y_j^e.
+// Writing idx = R·q + r with R = 2^(logL−m) and ω_N = ω^R:
+//
+//	V[e] = Σ_r (ω^e)^r · U_r[e],   U_r[e] = Σ_{j: r_j = r} coefs[j]·ω_N^(q_j·e),
+//
+// where each U_r is one FFT of size 2^m. Mᵀ is a bit reversal followed by
+// the transposed Möbius steps. The result is the same table as with addEqs;
+// when the FFTs would cost more (few points, many residues), addEqs is used.
+func addPowEqs(w polynomial.MultiLin, logL int, idx []int, coefs []fr.Element) {
+	n := len(w)
+	m := 0
+	for 1<<m < n {
+		m++
+	}
+	R := 1 << (logL - m)
+	byResidue := make(map[int][]int)
+	for j, ix := range idx {
+		byResidue[ix%R] = append(byResidue[ix%R], j)
+	}
+	// rough multiplication counts: one eq table per point, against one FFT
+	// per residue class plus Horner's rule over all R classes
+	if naive, viaFFT := 2*len(idx)*n, len(byResidue)*(n/2*m)+R*n; m == 0 || viaFFT >= naive {
+		pts := make([][]fr.Element, len(idx))
+		for j, ix := range idx {
+			pts[j] = pow(domainElement(logL, ix), m)
+		}
+		addEqs(w, pts, coefs)
+
+		return
+	}
+	residues := make([]int, 0, len(byResidue))
+	for r := range byResidue {
+		residues = append(residues, r)
+	}
+	u := make([][]fr.Element, R) // u[r] = U_r in natural order, nil if empty
+	d := domain(n)
+	par.Range(len(residues), 1, func(start, end int) {
+		for k := start; k < end; k++ {
+			r := residues[k]
+			a := make([]fr.Element, n)
+			for _, j := range byResidue[r] {
+				q := idx[j] / R
+				a[q].Add(&a[q], &coefs[j])
+			}
+			d.FFT(a, fft.DIF, fft.WithNbTasks(1))
+			utils.BitReverse(a)
+			u[r] = a
+		}
+	})
+	v := make([]fr.Element, n)
+	omega := generator(logL)
+	par.Range(n, 256, func(start, end int) {
+		x := powUint(omega, start) // ω^e
+		for e := start; e < end; e++ {
+			var acc fr.Element
+			for r := R - 1; r >= 0; r-- {
+				acc.Mul(&acc, &x)
+				if u[r] != nil {
+					acc.Add(&acc, &u[r][e])
+				}
+			}
+			v[e] = acc
+			x.Mul(&x, &omega)
+		}
+	})
+	// Mᵀ: bit reversal, then each Möbius step (c[i+h] −= c[i]) transposed
+	utils.BitReverse(v)
+	for half := n / 2; half >= 1; half /= 2 {
+		h := half
+		par.Range(n/(2*h), max(1, 4096/h), func(first, last int) {
+			for blk := first; blk < last; blk++ {
+				start := blk * 2 * h
+				for i := start; i < start+h; i++ {
+					v[i].Sub(&v[i], &v[i+h])
+				}
+			}
+		})
+	}
+	par.Range(n, 4096, func(start, end int) {
+		for i := start; i < end; i++ {
+			w[i].Add(&w[i], &v[i])
+		}
+	})
+}
+
 // evalEq is eq(a, b) for vectors of equal length; 1 for empty vectors.
 func evalEq(a, b []fr.Element) fr.Element {
 	if len(a) == 0 {

@@ -79,6 +79,32 @@ func TestGeneratorsAreConsistent(t *testing.T) {
 
 // W8 (Claim 4.15): folding a codeword of f̂ with α gives the codeword of
 // f̂(α, ·) on the 2^k-th powers of the domain; computed from one leaf.
+// TestAddPowEqs checks the FFT route for the query constraints against one
+// eq table per point, for both routes of addPowEqs (FFT and fallback).
+func TestAddPowEqs(t *testing.T) {
+	for _, tc := range []struct{ m, logL, t int }{
+		{13, 15, 190}, {10, 14, 160}, {7, 13, 150}, {4, 12, 140}, {6, 7, 40}, {0, 3, 5}, {10, 12, 1},
+	} {
+		idx := make([]int, tc.t)
+		coefs := make([]fr.Element, tc.t)
+		pts := make([][]fr.Element, tc.t)
+		for j := range idx {
+			idx[j] = (j*2654435761 + 17) % (1 << tc.logL) // spread, with repeats when t > 2^logL
+			coefs[j].MustSetRandom()
+			pts[j] = pow(domainElement(tc.logL, idx[j]), tc.m)
+		}
+		base := randomTable(tc.m)
+		want, got := base.Clone(), base.Clone()
+		addEqs(want, pts, coefs)
+		addPowEqs(got, tc.logL, idx, coefs)
+		for i := range want {
+			if !want[i].Equal(&got[i]) {
+				t.Fatalf("m=%d logL=%d t=%d: entry %d differs", tc.m, tc.logL, tc.t, i)
+			}
+		}
+	}
+}
+
 func TestFoldLeaf(t *testing.T) {
 	for _, tc := range []struct{ m, k int }{{4, 1}, {5, 2}, {6, 4}, {4, 4}, {3, 0}} {
 		table := randomTable(tc.m)

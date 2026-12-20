@@ -505,18 +505,16 @@ func openBatch(tr Transcript, p Params, cs []*Committed, forms []Form, ws []poly
 		gamma := tr.Challenge("whir/gamma")
 		rp.Queries = openQueries(prev, rPrev.Fold, idx)
 
-		// W_i = W_{i−1}(α_{i−1}, ·) + Σ_j γ^(j+1)·eq(pow(z_j), ·)
+		// W_i = W_{i−1}(α_{i−1}, ·) + Σ_j γ^(j+1)·eq(pow(z_j), ·): z_0 is the
+		// out-of-domain point, z_j = y = (ω^ix)^(2^k) ∈ L_{i−1}^(2^k) for j ≥ 1
 		coef = gamma
-		pts := make([][]fr.Element, 0, len(idx)+1)
-		coefs := make([]fr.Element, 0, len(idx)+1)
-		pts, coefs = append(pts, z0pow), append(coefs, coef)
-		for _, ix := range idx {
+		addEqs(tables[1], [][]fr.Element{z0pow}, []fr.Element{coef})
+		coefs := make([]fr.Element, len(idx))
+		for j := range idx {
 			coef.Mul(&coef, &gamma)
-			// z_j = y = (ω^ix)^(2^k) ∈ L_{i−1}^(2^k)
-			y := domainElement(rPrev.LogDomain-rPrev.Fold, ix)
-			pts, coefs = append(pts, pow(y, r.NumVars)), append(coefs, coef)
+			coefs[j] = coef
 		}
-		addEqs(tables[1], pts, coefs)
+		addPowEqs(tables[1], rPrev.LogDomain-rPrev.Fold, idx, coefs)
 
 		rp.Sumcheck, _ = sumcheck.ProveRounds(tr, tables, product, r.Fold)
 		proof.Rounds = append(proof.Rounds, rp)
