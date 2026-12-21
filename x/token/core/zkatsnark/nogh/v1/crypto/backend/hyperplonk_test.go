@@ -6,6 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 package backend_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -231,6 +232,53 @@ func TestHyperPlonk_RejectsForeignKeysAndConstraintSystems(t *testing.T) {
 	_, err = f.b.Prove(r1csCS, f.pk, w)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "SparseR1CS")
+}
+
+// TestHyperPlonk_PrecomputedMasks: proofs made with precomputed masks verify,
+// each mask is used by one proof, and proving goes on without masks.
+func TestHyperPlonk_PrecomputedMasks(t *testing.T) {
+	f := newHyperPlonkFixture(t)
+
+	w, err := frontend.NewWitness(&trivialCircuit{X: 42, Y: 42}, ecc.BN254.ScalarField())
+	require.NoError(t, err)
+	pubW, err := w.Public()
+	require.NoError(t, err)
+
+	n, err := backend.HyperPlonkPooledMasks(f.pk)
+	require.NoError(t, err)
+	require.Equal(t, 0, n, "no masks by default")
+	require.NoError(t, backend.PrecomputeHyperPlonkMasks(f.pk, 1))
+	n, err = backend.HyperPlonkPooledMasks(f.pk)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+
+	// the first proof takes the mask, the second makes its own
+	proofs := make([][]byte, 2)
+	for i := range proofs {
+		proofs[i], err = f.b.Prove(f.cs, f.pk, w)
+		require.NoError(t, err)
+		require.NoError(t, f.b.Verify(f.vk, proofs[i], pubW))
+		n, err = backend.HyperPlonkPooledMasks(f.pk)
+		require.NoError(t, err)
+		require.Equal(t, 0, n)
+	}
+	require.NotEqual(t, proofs[0], proofs[1])
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, backend.RefillHyperPlonkMasks(ctx, f.pk, 1), context.Canceled)
+
+	// only hyperplonk keys have masks
+	fri, err := backend.NewProofSystemBackend("plonkfri", ecc.BN254)
+	require.NoError(t, err)
+	friPKBytes, _, err := fri.Setup(f.cs)
+	require.NoError(t, err)
+	friPK, err := fri.NewProvingKey(friPKBytes)
+	require.NoError(t, err)
+	require.Error(t, backend.PrecomputeHyperPlonkMasks(friPK, 1))
+	require.Error(t, backend.PrecomputeHyperPlonkMasks(nil, 1))
+	_, err = backend.HyperPlonkPooledMasks(nil)
+	require.Error(t, err)
 }
 
 // FuzzHyperPlonkVerifyNoPanic fuzzes the hyperplonk key and proof decoders, which

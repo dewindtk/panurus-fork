@@ -6,6 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 package backend
 
 import (
+	"context"
+
 	"github.com/consensys/gnark-crypto/ecc"
 	fr_bn254 "github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/consensys/gnark/backend/witness"
@@ -146,6 +148,58 @@ func (b *hyperPlonkBackend) Verify(vk *VerifyingKey, proofBytes []byte, publicWi
 	}
 
 	return hyperplonk.Verify(proof, key, public)
+}
+
+// PrecomputeHyperPlonkMasks samples and commits n WHIR opening masks for pk,
+// a key of the "hyperplonk" proof system, and keeps them in pk. Each of the
+// next n proofs made with pk then takes one mask instead of committing to
+// one, which lowers its latency but not the total work. Every mask is used
+// by one proof only and is bound to pk's verifying key; once the masks are
+// used up, proving is as without them. Proofs and verification are
+// unchanged. Off by default; safe to call concurrently with Prove (the masks
+// are the only mutable state of a ProvingKey, and are locked). A pooled
+// mask must stay as secret as a witness until it is used.
+func PrecomputeHyperPlonkMasks(pk *ProvingKey, n int) error {
+	key, err := hyperPlonkKey(pk)
+	if err != nil {
+		return err
+	}
+
+	return key.PrecomputeMasks(n)
+}
+
+// RefillHyperPlonkMasks keeps at least target precomputed masks in pk (see
+// PrecomputeHyperPlonkMasks): it makes a mask whenever a proof takes one,
+// until ctx is done, and then returns ctx.Err(). Run it in its own goroutine
+// when the prover has idle time; the masks it makes compete for the CPU with
+// the proofs made meanwhile.
+func RefillHyperPlonkMasks(ctx context.Context, pk *ProvingKey, target int) error {
+	key, err := hyperPlonkKey(pk)
+	if err != nil {
+		return err
+	}
+
+	return key.RefillMasks(ctx, target)
+}
+
+// HyperPlonkPooledMasks returns the number of precomputed masks held by pk,
+// a key of the "hyperplonk" proof system.
+func HyperPlonkPooledMasks(pk *ProvingKey) (int, error) {
+	key, err := hyperPlonkKey(pk)
+	if err != nil {
+		return 0, err
+	}
+
+	return key.PooledMasks(), nil
+}
+
+// hyperPlonkKey returns the underlying key of a "hyperplonk" proving key.
+func hyperPlonkKey(pk *ProvingKey) (*hyperplonk.ProvingKey, error) {
+	if pk == nil {
+		return nil, errors.New("hyperplonk backend: proving key is nil")
+	}
+
+	return (&hyperPlonkBackend{curve: pk.curve}).provingKey(pk)
 }
 
 // provingKey validates that pk was produced for HyperPlonk and this backend's

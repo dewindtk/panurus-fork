@@ -90,6 +90,8 @@
 //   - WHIR rate ρ = 1/4 and folding k = 3 (fork commit f1a07b99), was
 //     ρ = 1/8, k = 4; the query counts rise so that every error term stays
 //     below 2^−128.
+//   - the optional pool of precomputed opening masks (maskpool.go; fork
+//     commit 2afdc008); without masks in the pool the prover is unchanged.
 //
 // # Security status
 //
@@ -178,6 +180,7 @@ type ProvingKey struct {
 	Vk        *VerifyingKey
 	index     *piop.Index
 	committed *whir.Committed
+	masks     *maskPool // precomputed masks of the opening (maskpool.go)
 }
 
 // Proof is the PIOP transcript, the value of every committed polynomial at
@@ -317,7 +320,7 @@ func Setup(spr *cs.SparseR1CS, regime Regime, opts ...SetupOption) (*ProvingKey,
 	}
 	vk := &VerifyingKey{NumVars: idx.NumVars, NbPublic: idx.NbPublic, Regime: regime, NoZK: cfg.noZK, Circuit: idx.Digest}
 	idx.Plain = cfg.noZK
-	pk := &ProvingKey{Vk: vk, index: idx}
+	pk := &ProvingKey{Vk: vk, index: idx, masks: newMaskPool()}
 	if err := pk.commit(); err != nil {
 		return nil, nil, err
 	}
@@ -490,23 +493,28 @@ func proveWires(pk *ProvingKey, public []fr.Element, wires [4][]fr.Element) (*Pr
 	m := params.NumVars
 	committed := []*whir.Committed{pk.committed}
 	var commitErr error
-	// the mask of the opening is independent of everything else: sample it
-	// now and commit to it while the PIOP runs (the commitment draws no
-	// randomness, so the prover's random stream is read by one goroutine)
+	// the mask of the opening is independent of everything else: take one
+	// from the pool (maskpool.go), or sample it now and commit to it while
+	// the PIOP runs (the commitment draws no randomness, so the prover's
+	// random stream is read by one goroutine)
 	type maskResult struct {
 		c   *whir.Committed
 		err error
 	}
 	maskCh := make(chan maskResult, 1)
 	if !pk.Vk.NoZK {
-		seed, err := whir.SampleMask(params)
-		if err != nil {
-			return nil, err
+		if c := pk.takeMask(); c != nil {
+			maskCh <- maskResult{c: c}
+		} else {
+			seed, err := whir.SampleMask(params)
+			if err != nil {
+				return nil, err
+			}
+			go func() {
+				c, err := seed.Commit(params)
+				maskCh <- maskResult{c, err}
+			}()
 		}
-		go func() {
-			c, err := seed.Commit(params)
-			maskCh <- maskResult{c, err}
-		}()
 	}
 	// the PIOP commits to w (μ+2 variables, column first); it is committed
 	// with the column last, at its natural size, with salted leaves

@@ -39,8 +39,10 @@ const (
 // ProvingKey is an opaque, already-deserialized proving key produced by
 // ProofSystemBackend.NewProvingKey. It is immutable after construction and
 // safe for concurrent use by any number of goroutines (gnark's Prove does
-// not mutate the underlying key). A ProvingKey is only ever valid for the
-// proof system and curve it was deserialized for; passing it to a backend
+// not mutate the underlying key; a hyperplonk key may in addition hold
+// precomputed masks, see PrecomputeHyperPlonkMasks, which are locked). A
+// ProvingKey is only ever valid for the proof system and curve it was
+// deserialized for; passing it to a backend
 // for a different system or curve returns an error rather than panicking.
 type ProvingKey struct {
 	system string

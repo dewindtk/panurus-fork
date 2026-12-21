@@ -295,7 +295,7 @@ func (pk *ProvingKey) ReadFrom(in io.Reader) (int64, error) {
 	if idx.ComputeDigest() != vk.Circuit {
 		return r.n, errors.Errorf("%w: tables do not match the circuit hash", ErrInvalidKey)
 	}
-	p := &ProvingKey{Vk: vk, index: idx}
+	p := &ProvingKey{Vk: vk, index: idx, masks: newMaskPool()}
 	if err := p.commit(); err != nil {
 		return r.n, errors.Errorf("%w: %v", ErrInvalidKey, err)
 	}

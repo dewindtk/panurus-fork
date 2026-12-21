@@ -149,6 +149,20 @@ externally reviewed**, so treat it as experimental.
 - **Resource limits.** As for `plonkfri`, operators must raise `maxRequestBytes` and `maxActionBytes`; the test
   fixtures use the same limits for both systems (`testutils.ResourceLimitsFor`).
 
+#### Precomputed masks (optional, off by default)
+
+The zero-knowledge opening of each proof commits to a fresh random mask polynomial. The mask depends on nothing else,
+so a prover with idle time can make masks ahead: `backend.PrecomputeHyperPlonkMasks(pk, n)` stores `n` committed masks
+in the proving key, and `backend.RefillHyperPlonkMasks(ctx, pk, target)`, run in its own goroutine, keeps `target`
+masks stored until `ctx` is done (`backend.HyperPlonkPooledMasks` reports how many are stored). Each proof takes one
+stored mask, under a lock, and never returns it; with none stored it makes its own as before. This lowers prove latency
+at 2^14 rows by about 7–15 ms (≈ 10 %) and saves no CPU. Proofs and verification are unchanged.
+
+Zero knowledge is preserved because a stored mask is drawn from the same source as a fresh one, before the witness and
+the transcript exist, and is used by one proof only; a mask made for another verifying key is dropped, never used (fork
+`docs/hyperplonk/ZK-SECURITY.md`, step 3d). A stored mask must stay as secret as a witness until it is used, and costs
+about 13 MiB of memory at 2^14 rows.
+
 #### Serialization
 
 Keys and proofs are encoded by `crypto/internal/hyperplonk/bn254`. Every object starts with a 4-byte magic and a
