@@ -50,8 +50,6 @@
 package whir
 
 import (
-	"sync"
-
 	"github.com/hyperledger-labs/fabric-smart-client/pkg/utils/errors"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
@@ -116,24 +114,6 @@ func (f Form) value(t polynomial.MultiLin) fr.Element {
 	}
 
 	return res
-}
-
-// weight returns the table Σ Coef·eq(Point, ·) of the form, or nil if the
-// form only reads table entries (then value is cheaper).
-func (f Form) weight(size int) polynomial.MultiLin {
-	onlyIndex := true
-	for _, tm := range f {
-		onlyIndex = onlyIndex && tm.AtIndex
-	}
-	if onlyIndex {
-		return nil
-	}
-	w := make(polynomial.MultiLin, size)
-	one := make([]fr.Element, 1)
-	one[0].SetOne()
-	addForms(w, []Form{f}, one)
-
-	return w
 }
 
 // addForms adds Σ_k scale[k]·(weight of forms[k]) to w.
@@ -322,75 +302,305 @@ func (c *Committed) newTree(k int) *merkleTree {
 	})
 }
 
-// Weights returns the weight table of every form on tables of the given size
-// (nil for a form that only reads table entries), built in parallel. A
-// prover that needs the forms several times (values, mask values, the
-// combined constraint of the opening) builds them once with Weights and
+// FormWeights holds the weight tables of a list of forms on tables of 2^n
+// entries. A prover builds them once (Weights) and uses them for the values
+// of the forms, the mask's values and the combined constraint of the opening.
+//
+// They are kept factored. A form with one term at a point z = (h, b) whose
+// last s coordinates b are 0 or 1 has the weight
+//
+//	coef·eq(z, i) = coef·eq(h, ⌊i/2^s⌋)·[i mod 2^s = b],
+//
+// nonzero on one entry in 2^s, where it reads the table eq(h, ·) of 2^(n−s)
+// entries; forms with the same head h share that table. The HyperPlonk claims
+// on the four columns j of Q are such points, (r, ⟨j⟩) for one r: one table
+// of 2^(n−2) entries serves all four, and applying them to a table costs 2^n
+// multiplications instead of 4·2^n. A form with several terms
+// keeps its full weight table (s = 0); a form that only reads table entries
+// has none.
+type FormWeights struct {
+	size   int
+	groups []weightGroup
+	index  []int // the forms that only read table entries
+}
+
+// weightGroup is a table eq(h, ·), or the full weight of one form with
+// several terms, and the forms that read it.
+type weightGroup struct {
+	head    []fr.Element // h, unless form is set
+	form    Form         // the form with several terms whose weight eq is
+	s       int          // number of Boolean coordinates after h
+	eq      polynomial.MultiLin
+	members []weightMember
+}
+
+// weightMember is one form of a group: its weight has entry coef·eq[i] at
+// position i·2^s + low and is zero elsewhere.
+type weightMember struct {
+	form int
+	low  int
+	coef fr.Element
+}
+
+// Weights returns the weight tables of the forms on tables of the given size,
+// built in parallel. A prover that needs the forms several times (values,
+// mask values, the combined constraint of the opening) builds them once and
 // passes them to EvaluationsWeighted and OpenBatchWithMaskWeighted.
-func Weights(forms []Form, size int) []polynomial.MultiLin {
-	ws := make([]polynomial.MultiLin, len(forms))
-	par.Range(len(forms), 1, func(start, end int) {
-		for k := start; k < end; k++ {
-			ws[k] = forms[k].weight(size)
-		}
-	})
+func Weights(forms []Form, size int) *FormWeights {
+	ws := &FormWeights{size: size}
+	for k, f := range forms {
+		ws.add(k, f)
+	}
+	ws.build()
 
 	return ws
 }
 
+// with returns the weights with form k added; ws is not changed, its tables
+// are shared.
+func (ws *FormWeights) with(k int, f Form) *FormWeights {
+	out := &FormWeights{size: ws.size, groups: append([]weightGroup(nil), ws.groups...), index: append([]int(nil), ws.index...)}
+	for g := range out.groups {
+		out.groups[g].members = append([]weightMember(nil), out.groups[g].members...)
+	}
+	out.add(k, f)
+	out.build()
+
+	return out
+}
+
+// add puts form k in a group (build then makes the tables of new groups).
+func (ws *FormWeights) add(k int, f Form) {
+	onlyIndex := true
+	for _, tm := range f {
+		onlyIndex = onlyIndex && tm.AtIndex
+	}
+	switch {
+	case onlyIndex:
+		ws.index = append(ws.index, k)
+	case len(f) == 1:
+		// split the point into head and Boolean tail; coordinate c is bit
+		// len(pt)−1−c of the index
+		pt := f[0].Point
+		split, low := len(pt), 0
+		for split > 0 && (pt[split-1].IsZero() || pt[split-1].IsOne()) {
+			split--
+			if pt[split].IsOne() {
+				low |= 1 << (len(pt) - 1 - split)
+			}
+		}
+		m := weightMember{k, low, f[0].Coef}
+		for g := range ws.groups {
+			if gr := &ws.groups[g]; gr.form == nil && gr.s == len(pt)-split && equalPoints(gr.head, pt[:split]) {
+				gr.members = append(gr.members, m)
+
+				return
+			}
+		}
+		ws.groups = append(ws.groups, weightGroup{head: pt[:split:split], s: len(pt) - split, members: []weightMember{m}})
+	default:
+		var one fr.Element
+		one.SetOne()
+		ws.groups = append(ws.groups, weightGroup{form: f, members: []weightMember{{k, 0, one}}})
+	}
+}
+
+func equalPoints(a, b []fr.Element) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !a[i].Equal(&b[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// build makes the tables of the groups that have none yet.
+func (ws *FormWeights) build() {
+	var todo []int
+	for g := range ws.groups {
+		if ws.groups[g].eq == nil {
+			todo = append(todo, g)
+		}
+	}
+	par.Range(len(todo), 1, func(start, end int) {
+		for _, g := range todo[start:end] {
+			gr := &ws.groups[g]
+			if gr.form != nil {
+				gr.eq = make(polynomial.MultiLin, ws.size)
+				one := make([]fr.Element, 1)
+				one[0].SetOne()
+				addForms(gr.eq, []Form{gr.form}, one)
+
+				continue
+			}
+			gr.eq = make(polynomial.MultiLin, 1<<len(gr.head))
+			fillEq(gr.eq, gr.head)
+		}
+	})
+}
+
+// fillEq sets t = eq(point, ·), 2^len(point) entries. Since
+// eq((x, y), (b, c)) = eq(x, b)·eq(y, c), the block of entries with leading
+// bits b is eq(y, ·) scaled by eq(x, b): the blocks are filled in parallel.
+func fillEq(t polynomial.MultiLin, point []fr.Element) {
+	n := len(point)
+	p := 0
+	for 1<<p < 2*par.Workers() && n-p > 10 {
+		p++
+	}
+	head := make(polynomial.MultiLin, 1<<p)
+	head[0].SetOne()
+	head.Eq(point[:p])
+	block := 1 << (n - p)
+	par.Range(len(head), 1, func(start, end int) {
+		for b := start; b < end; b++ {
+			blk := t[b*block : (b+1)*block]
+			blk[0] = head[b] // Eq reads only entries it has written
+			blk.Eq(point[p:])
+		}
+	})
+}
+
 // EvaluationsWeighted is Evaluations with the weight tables ws = Weights(forms, ·).
-func EvaluationsWeighted(cs []*Committed, forms []Form, ws []polynomial.MultiLin) [][]fr.Element {
+func EvaluationsWeighted(cs []*Committed, forms []Form, ws *FormWeights) [][]fr.Element {
 	var tables []polynomial.MultiLin
 	for _, c := range cs {
 		tables = append(tables, c.tables...)
 	}
 
-	return evaluations(tables, forms, ws)
+	return ws.values(tables, forms, 0, len(forms))
 }
 
-func evaluations(tables []polynomial.MultiLin, forms []Form, ws []polynomial.MultiLin) [][]fr.Element {
+// values returns out[j][k−lo] = forms[k] applied to tables[j] for the forms
+// lo ≤ k < hi. The table of a group is read once for all its forms and all
+// the tables, in parallel over its entries, each worker summing on its own.
+func (ws *FormWeights) values(tables []polynomial.MultiLin, forms []Form, lo, hi int) [][]fr.Element {
 	out := make([][]fr.Element, len(tables))
 	for j := range out {
-		out[j] = make([]fr.Element, len(forms))
+		out[j] = make([]fr.Element, hi-lo)
 	}
-	// one inner product per polynomial and form
-	par.Range(len(forms), 1, func(start, end int) {
-		for k := start; k < end; k++ {
+	for _, k := range ws.index {
+		if lo <= k && k < hi {
 			for j, t := range tables {
-				if ws[k] != nil {
-					out[j][k] = innerProduct(t, ws[k])
-				} else {
-					out[j][k] = forms[k].value(t)
+				out[j][k-lo] = forms[k].value(t)
+			}
+		}
+	}
+	// one job per slice of a group's table, of about the same work; all jobs
+	// run in one parallel loop, each with sums of its own
+	type job struct {
+		g, start, end int
+		ms            []weightMember
+		sums          []fr.Element // sums[c·len(tables) + j]: member c, table j
+	}
+	var jobs []job
+	for g := range ws.groups {
+		var ms []weightMember
+		for _, m := range ws.groups[g].members {
+			if lo <= m.form && m.form < hi {
+				ms = append(ms, m)
+			}
+		}
+		if len(ms) == 0 {
+			continue
+		}
+		n := len(ws.groups[g].eq)
+		step := max(1<<12/len(ms), 1)
+		for start := 0; start < n; start += step {
+			jobs = append(jobs, job{g: g, start: start, end: min(start+step, n), ms: ms})
+		}
+	}
+	nt := len(tables)
+	par.Range(len(jobs), 1, func(first, last int) {
+		for b := first; b < last; b++ {
+			jb := &jobs[b]
+			s := ws.groups[jb.g].s
+			eq := ws.groups[jb.g].eq[jb.start:jb.end]
+			jb.sums = make([]fr.Element, len(jb.ms)*nt)
+			for c := range jb.ms {
+				low := jb.ms[c].low
+				for j, t := range tables {
+					// the entries this slice of eq reads lie in this slice of t
+					t = t[jb.start<<s : jb.end<<s]
+					var acc, x fr.Element
+					for i := range eq {
+						x.Mul(&t[i<<s+low], &eq[i])
+						acc.Add(&acc, &x)
+					}
+					jb.sums[c*nt+j] = acc
 				}
 			}
 		}
 	})
+	for b, jb := range jobs {
+		for c, m := range jb.ms {
+			for j := range tables {
+				out[j][m.form-lo].Add(&out[j][m.form-lo], &jb.sums[c*nt+j])
+			}
+		}
+		if b+1 == len(jobs) || jobs[b+1].g != jb.g { // last job of the group
+			for _, m := range jb.ms {
+				for j := range tables {
+					out[j][m.form-lo].Mul(&out[j][m.form-lo], &m.coef)
+				}
+			}
+		}
+	}
 
 	return out
 }
 
-// combineWeights returns W = Σ_k scale[k]·(weight of forms[k]), from the
-// weight tables ws (nil for a form that only reads table entries).
-func combineWeights(size int, forms []Form, ws []polynomial.MultiLin, scale []fr.Element) polynomial.MultiLin {
-	w := make(polynomial.MultiLin, size)
-	par.Range(size, 4096, func(start, end int) {
-		var t fr.Element
-		for k, wk := range ws {
-			if wk == nil {
-				continue
+// combine returns W = Σ_k scale[k]·(weight of forms[k]) in one pass over W,
+// in parallel over disjoint ranges of its entries. A group adds c_b·eq[i] at
+// the entries i·2^s + b, where c_b sums scale·coef over its forms with tail b.
+// alongside, if not nil, is called on each range in the same parallel loop.
+func (ws *FormWeights) combine(forms []Form, scale []fr.Element, alongside func(start, end int)) polynomial.MultiLin {
+	type part struct {
+		eq   polynomial.MultiLin
+		s    int
+		lows []int
+		cs   []fr.Element
+	}
+	parts := make([]part, len(ws.groups))
+	var t fr.Element
+	for g, gr := range ws.groups {
+		p := part{eq: gr.eq, s: gr.s}
+	members:
+		for _, m := range gr.members {
+			t.Mul(&scale[m.form], &m.coef)
+			for c, low := range p.lows {
+				if low == m.low {
+					p.cs[c].Add(&p.cs[c], &t)
+
+					continue members
+				}
 			}
-			for i := start; i < end; i++ {
-				t.Mul(&scale[k], &wk[i])
-				w[i].Add(&w[i], &t)
+			p.lows, p.cs = append(p.lows, m.low), append(p.cs, t)
+		}
+		parts[g] = p
+	}
+	w := make(polynomial.MultiLin, ws.size)
+	par.Range(len(w), 4096, func(start, end int) {
+		if alongside != nil {
+			alongside(start, end)
+		}
+		var x fr.Element
+		for _, p := range parts {
+			for c, low := range p.lows {
+				// the entries i·2^s + low in [start, end)
+				for i := (start - low + 1<<p.s - 1) >> p.s; i<<p.s+low < end; i++ {
+					x.Mul(&p.cs[c], &p.eq[i])
+					w[i<<p.s+low].Add(&w[i<<p.s+low], &x)
+				}
 			}
 		}
 	})
-	var t fr.Element
-	for k, form := range forms {
-		if ws[k] != nil {
-			continue
-		}
-		for _, tm := range form { // only table entries
+	for _, k := range ws.index {
+		for _, tm := range forms[k] {
 			t.Mul(&scale[k], &tm.Coef)
 			w[tm.Index].Add(&w[tm.Index], &t)
 		}
@@ -401,7 +611,7 @@ func combineWeights(size int, forms []Form, ws []polynomial.MultiLin, scale []fr
 
 // OpenBatchWithMaskWeighted is OpenBatchWithMask with the weight tables
 // ws = Weights(forms, 2^p.NumVars) already built; ws may be nil.
-func OpenBatchWithMaskWeighted(tr Transcript, p Params, cs []*Committed, forms []Form, ws []polynomial.MultiLin, values [][]fr.Element, cm *Committed) (*Proof, error) {
+func OpenBatchWithMaskWeighted(tr Transcript, p Params, cs []*Committed, forms []Form, ws *FormWeights, values [][]fr.Element, cm *Committed) (*Proof, error) {
 	if cm == nil || len(cm.tables) != 1 || cm.salts == nil || len(cm.tables[0]) != 1<<p.NumVars {
 		return nil, errors.New("whir: the mask must be one salted polynomial of full size")
 	}
@@ -413,7 +623,7 @@ func OpenBatchWithMaskWeighted(tr Transcript, p Params, cs []*Committed, forms [
 // opening is not zero-knowledge (it reveals combinations of the committed
 // polynomials). The proof has no mask root, values or out-of-domain values;
 // check it with VerifyBatchPlain. For measurement only.
-func OpenBatchPlain(tr Transcript, p Params, cs []*Committed, forms []Form, ws []polynomial.MultiLin, values [][]fr.Element) (*Proof, error) {
+func OpenBatchPlain(tr Transcript, p Params, cs []*Committed, forms []Form, ws *FormWeights, values [][]fr.Element) (*Proof, error) {
 	return openBatch(tr, p, cs, forms, ws, values, nil)
 }
 
@@ -422,18 +632,22 @@ func OpenBatchPlain(tr Transcript, p Params, cs []*Committed, forms []Form, ws [
 // joins the batch as last polynomial.
 func addMask(
 	tr Transcript, p Params, proof *Proof, cm *Committed,
-	tablesIn []polynomial.MultiLin, cs []*Committed, forms []Form, ws []polynomial.MultiLin, values [][]fr.Element,
-) ([]polynomial.MultiLin, []*Committed, []Form, []polynomial.MultiLin, [][]fr.Element) {
+	tablesIn []polynomial.MultiLin, cs []*Committed, forms []Form, ws *FormWeights, values [][]fr.Element,
+) ([]polynomial.MultiLin, []*Committed, []Form, *FormWeights, [][]fr.Element) {
 	mask := cm.tables[0]
 	proof.MaskRoot = cm.Root
 	tr.Append("whir/mask", cm.Root[:])
 	forms = append(append([]Form(nil), forms...), At(pow(tr.Challenge("whir/mask/ood"), p.NumVars)))
-	ws = append(append([]polynomial.MultiLin(nil), ws...), forms[len(forms)-1].weight(1<<p.NumVars))
 	last := len(forms) - 1
-	proof.MaskValues = evaluations([]polynomial.MultiLin{mask}, forms, ws)[0]
+	ws = ws.with(last, forms[last])
+	// the mask on the caller's forms, then every polynomial and the mask on
+	// the new form, in one pass over its table
+	proof.MaskValues = append(ws.values([]polynomial.MultiLin{mask}, forms, 0, last)[0], fr.Element{})
+	onNew := ws.values(append(tablesIn[:len(tablesIn):len(tablesIn)], mask), forms, last, last+1)
+	proof.MaskValues[last] = onNew[len(tablesIn)][0]
 	proof.MaskOOD = make([]fr.Element, len(tablesIn))
-	for j, row := range evaluations(tablesIn, forms[last:], ws[last:]) {
-		proof.MaskOOD[j] = row[0]
+	for j := range tablesIn {
+		proof.MaskOOD[j] = onNew[j][0]
 	}
 	tr.AppendElements("whir/mask/values", proof.MaskValues...)
 	tr.AppendElements("whir/mask/ood/values", proof.MaskOOD...)
@@ -444,7 +658,7 @@ func addMask(
 }
 
 // openBatch opens the batch, with the mask cm unless it is nil.
-func openBatch(tr Transcript, p Params, cs []*Committed, forms []Form, ws []polynomial.MultiLin, values [][]fr.Element, cm *Committed) (*Proof, error) {
+func openBatch(tr Transcript, p Params, cs []*Committed, forms []Form, ws *FormWeights, values [][]fr.Element, cm *Committed) (*Proof, error) {
 	var tablesIn []polynomial.MultiLin
 	roots := make([]Digest, len(cs))
 	for i, c := range cs {
@@ -464,10 +678,14 @@ func openBatch(tr Transcript, p Params, cs []*Committed, forms []Form, ws []poly
 		tablesIn, cs, forms, ws, _ = addMask(tr, p, proof, cm, tablesIn, cs, forms, ws, values)
 	}
 
-	// virtual polynomial ĝ = Σ_j γ^j·f̂_j (Construction 7.4)
+	// virtual polynomial ĝ = Σ_j γ^j·f̂_j (Construction 7.4) and combined
+	// constraint W = Σ_k γ₀^k · (weight of form k) (Construction 5.5). The
+	// two challenges follow each other in the transcript, so both tables are
+	// built in one parallel pass.
 	batch := powers(tr.Challenge("whir/batch"), len(tablesIn))
+	combine := powers(tr.Challenge("whir/combine"), len(forms))
 	f := make(polynomial.MultiLin, 1<<p.NumVars)
-	par.Range(len(f), 1<<12, func(start, end int) {
+	w := ws.combine(forms, combine, func(start, end int) {
 		var t fr.Element
 		for j, tab := range tablesIn {
 			for i := start; i < end; i++ {
@@ -476,11 +694,6 @@ func openBatch(tr Transcript, p Params, cs []*Committed, forms []Form, ws []poly
 			}
 		}
 	})
-
-	// combine the constraints: W = Σ_k γ₀^k · (weight of form k)
-	// (Construction 5.5)
-	combine := powers(tr.Challenge("whir/combine"), len(forms))
-	w := combineWeights(len(f), forms, ws, combine)
 	tables := []polynomial.MultiLin{f, w}
 
 	proof.Initial, _ = sumcheck.ProveRounds(tr, tables, product, p.Rounds[0].Fold)
@@ -538,24 +751,6 @@ func Evaluations(cs []*Committed, forms []Form) [][]fr.Element {
 	}
 
 	return EvaluationsWeighted(cs, forms, Weights(forms, len(cs[0].tables[0])))
-}
-
-// innerProduct returns Σ_i a[i]·b[i].
-func innerProduct(a, b []fr.Element) fr.Element {
-	var mu sync.Mutex
-	var res fr.Element
-	par.Range(len(a), 1<<12, func(start, end int) {
-		var acc, x fr.Element
-		for i := start; i < end; i++ {
-			x.Mul(&a[i], &b[i])
-			acc.Add(&acc, &x)
-		}
-		mu.Lock()
-		res.Add(&res, &acc)
-		mu.Unlock()
-	})
-
-	return res
 }
 
 func bindStatement(tr Transcript, roots []Digest, forms []Form, values [][]fr.Element) {
