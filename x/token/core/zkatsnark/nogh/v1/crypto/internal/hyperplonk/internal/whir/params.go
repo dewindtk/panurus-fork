@@ -58,6 +58,7 @@ type Params struct {
 	NumVars      int // m = m₀
 	LogInvRate   int // log₂(1/ρ₀)
 	Folding      int // k
+	MaxFinalVars int // early stopping: no further iteration once m_i ≤ MaxFinalVars
 	SecurityBits int // λ: every round-by-round error is at most 2^−λ
 	Regime       Regime
 	Rounds       []Round // i = 0..M−1
@@ -67,19 +68,25 @@ type Params struct {
 // NewParams derives the schedule.
 //
 //   - k₀ = min(k, m); further iterations with k_i = k while at least k
-//     variables remain. The rest (fewer than k variables) is sent in clear.
+//     variables remain and more than maxFinalVars do (early stopping). The
+//     rest, f̂_M in m_M ≤ max(maxFinalVars, k − 1) variables, is sent in
+//     clear. maxFinalVars = 0 folds as far as k allows. Stopping early drops
+//     the last iterations, whose Merkle openings cost more than the 2^m_M
+//     values of a larger final polynomial; every remaining error term is
+//     one of the full schedule's, and the final term is (1 − δ_{M−1})^t_{M−1}
+//     for the new last iteration, so Check bounds the same terms as before.
 //   - L_i = L_{i−1}², so |L_i| = |L₀|/2^i and the rate drops by 2^(k−1) per
 //     iteration (WHIR §2.1).
 //   - t_i is the least number of queries with (1 − δ_i)^t ≤ 2^−λ up to the
 //     additive term of ε_shift, which Check accounts for exactly.
-func NewParams(numVars, logInvRate, folding, securityBits int, regime Regime) (Params, error) {
-	if numVars < 0 || numVars > 26 || logInvRate < 1 || folding < 1 || securityBits < 1 {
+func NewParams(numVars, logInvRate, folding, maxFinalVars, securityBits int, regime Regime) (Params, error) {
+	if numVars < 0 || numVars > 26 || logInvRate < 1 || folding < 1 || maxFinalVars < 0 || maxFinalVars > 26 || securityBits < 1 {
 		return Params{}, errors.New("whir: invalid parameters")
 	}
-	p := Params{NumVars: numVars, LogInvRate: logInvRate, Folding: folding, SecurityBits: securityBits, Regime: regime}
+	p := Params{NumVars: numVars, LogInvRate: logInvRate, Folding: folding, MaxFinalVars: maxFinalVars, SecurityBits: securityBits, Regime: regime}
 	remaining := numVars
 	logDomain := numVars + logInvRate
-	for i := 0; i == 0 || remaining >= folding; i++ {
+	for i := 0; i == 0 || remaining >= folding && remaining > maxFinalVars; i++ {
 		k := min(folding, remaining)
 		r := Round{NumVars: remaining, LogDomain: logDomain, Fold: k}
 		// the +0.01 leaves room for the additive term ℓ·(t+1)/|F|
@@ -196,21 +203,26 @@ func (p Params) Errors(nbClaims, nbPolys int) []ErrorTerm {
 }
 
 // Check verifies that every error term is at most 2^−λ and that the schedule
-// is consistent.
+// is consistent: the rounds account for every variable, and every round
+// after the first starts with more than MaxFinalVars variables, so the final
+// polynomial has at most max(MaxFinalVars, k − 1) variables.
 func (p Params) Check() error {
+	if len(p.Rounds) == 0 {
+		return errors.New("whir: inconsistent schedule")
+	}
 	for _, e := range p.Errors(64, 16) {
 		if e.Log2 > -float64(p.SecurityBits) {
 			return errors.Errorf("whir: error term %s is 2^%.2f, above 2^-%d", e.Name, e.Log2, p.SecurityBits)
 		}
 	}
 	vars := p.NumVars
-	for _, r := range p.Rounds {
-		if r.NumVars != vars || r.LogDomain < r.NumVars || r.Fold > r.NumVars {
+	for i, r := range p.Rounds {
+		if r.NumVars != vars || r.LogDomain < r.NumVars || r.Fold > r.NumVars || i > 0 && r.NumVars <= p.MaxFinalVars {
 			return errors.New("whir: inconsistent schedule")
 		}
 		vars -= r.Fold
 	}
-	if vars != p.FinalVars {
+	if vars != p.FinalVars || vars > max(p.MaxFinalVars, p.Folding-1) {
 		return errors.New("whir: inconsistent schedule")
 	}
 

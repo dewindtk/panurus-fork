@@ -124,6 +124,8 @@ func TestKeyDecodingRejects(t *testing.T) {
 		"vk: wrong version":           mod(vkEnc, 4, 9),
 		"vk: too many rows":           mod(vkEnc, 8, MaxLogSize+1),
 		"vk: unknown regime":          mod(vkEnc, 16, 2),
+		"vk: other final size":        mod(vkEnc, 20, maxFinalVars+1),
+		"vk: final size out of range": mod(vkEnc, 19, 1),
 		"vk: truncated":               vkEnc[:len(vkEnc)-1],
 		"vk: too many publics":        mod(vkEnc, 10, 1), // 65536 + … public inputs for 512 rows
 		"pk: a table value changed":   mod(pkEnc, len(vkEnc)+40, pkEnc[len(vkEnc)+40]^1),
@@ -143,7 +145,7 @@ func TestKeyDecodingRejects(t *testing.T) {
 	}
 	// a changed circuit hash changes the digest: proofs no longer verify
 	var vk VerifyingKey
-	if _, err := vk.ReadFrom(bytes.NewReader(mod(vkEnc, 20, vkEnc[20]^1))); err != nil {
+	if _, err := vk.ReadFrom(bytes.NewReader(mod(vkEnc, 24, vkEnc[24]^1))); err != nil {
 		t.Fatal(err)
 	}
 	proof, _ := proveWires(f.pk, f.public, f.w)

@@ -949,11 +949,16 @@ func OpenBatchWithMask(tr Transcript, p Params, cs []*Committed, forms []Form, v
 }
 
 // term is one summand coef·eq(point, ·) of the weight, created when `offset`
-// variables had already been fixed.
+// variables had already been fixed. For a shift query, logL > 0 and point is
+// pow(ω_logL^idx, ·); for a table entry of a form, atIndex is set and point
+// is the hypercube point with index idx.
 type term struct {
-	coef   fr.Element
-	point  []fr.Element
-	offset int
+	coef    fr.Element
+	point   []fr.Element
+	offset  int
+	logL    int
+	idx     int
+	atIndex bool
 }
 
 // oracle describes what the verifier knows about an oracle: the roots of the
@@ -1043,6 +1048,39 @@ func checkQueries(o oracle, r Round, idx []int, op Opening, alphas []fr.Element)
 	}
 
 	return vals, ys, nil
+}
+
+// newFinalEvaluator returns a function giving f̂_M(pow(ω_logH^i, m_M)) for the
+// final queries (nbFinal points with logH = logFinal) and, through their
+// last m_M coordinates, the shift-query terms (logH = logL − split, the
+// subgroup that y^(2^split) lies in). Where a subgroup holds many of these
+// points, the values are read off the encoding of f̂_M on it: one FFT of size
+// 2^logH instead of 2^m_M multiplications per point. Early stopping makes
+// m_M large enough for this to matter. For any table both ways give the same
+// value (W1, whir.TestEncode), so the verifier's checks are unchanged.
+func newFinalEvaluator(final polynomial.MultiLin, finalVars, logFinal, nbFinal int, terms []term) func(logH, i int, point []fr.Element) fr.Element {
+	count := map[int]int{logFinal: nbFinal}
+	for _, tm := range terms {
+		if tm.logL > 0 {
+			count[tm.logL-(len(tm.point)-finalVars)]++
+		}
+	}
+	enc := make(map[int][]fr.Element)
+
+	return func(logH, i int, point []fr.Element) fr.Element {
+		// cost of the encoding: (2^logH/2)·logH multiplications, once; it
+		// needs a domain at least as large as the table
+		if logH < finalVars || count[logH]<<finalVars <= (logH<<logH)/2 {
+			return final.Evaluate(point, nil)
+		}
+		e, ok := enc[logH]
+		if !ok {
+			e = encode(final, logH)
+			enc[logH] = e
+		}
+
+		return e[i&(1<<logH-1)]
+	}
 }
 
 // Verify checks an opening proof for a commitment to a single polynomial.
@@ -1147,7 +1185,7 @@ func verifyBatch(tr Transcript, p Params, roots []Digest, nbPolys []int, salted 
 		}
 		for _, tm := range form {
 			t.Mul(&combine[k], &tm.Coef)
-			terms = append(terms, term{t, tm.point(p.NumVars), 0})
+			terms = append(terms, term{coef: t, point: tm.point(p.NumVars), idx: tm.Index, atIndex: tm.AtIndex})
 		}
 		t.Mul(&combine[k], &sigma)
 		claim.Add(&claim, &t)
@@ -1186,12 +1224,12 @@ func verifyBatch(tr Transcript, p Params, roots []Digest, nbPolys []int, salted 
 		coef = gamma
 		t.Mul(&coef, &rp.OOD)
 		claim.Add(&claim, &t)
-		terms = append(terms, term{coef, pow(z0, r.NumVars), offset})
+		terms = append(terms, term{coef: coef, point: pow(z0, r.NumVars), offset: offset})
 		for j := range folded {
 			coef.Mul(&coef, &gamma)
 			t.Mul(&coef, &folded[j])
 			claim.Add(&claim, &t)
-			terms = append(terms, term{coef, pow(ys[j], r.NumVars), offset})
+			terms = append(terms, term{coef: coef, point: pow(ys[j], r.NumVars), offset: offset, logL: rPrev.LogDomain - rPrev.Fold, idx: idx[j]})
 		}
 
 		alphas, claim, err = sumcheck.VerifyRounds(tr, claim, product.Degree, rp.Sumcheck)
@@ -1213,8 +1251,9 @@ func verifyBatch(tr Transcript, p Params, roots []Digest, nbPolys []int, salted 
 	if err != nil {
 		return errors.Errorf("whir: final queries: %w", err)
 	}
+	finalAt := newFinalEvaluator(proof.Final, p.FinalVars, last.LogDomain-last.Fold, len(idx), terms)
 	for j := range folded {
-		if got := proof.Final.Evaluate(pow(ys[j], p.FinalVars), nil); !got.Equal(&folded[j]) {
+		if got := finalAt(last.LogDomain-last.Fold, idx[j], pow(ys[j], p.FinalVars)); !got.Equal(&folded[j]) {
 			return ErrFold
 		}
 	}
@@ -1226,7 +1265,17 @@ func verifyBatch(tr Transcript, p Params, roots []Digest, nbPolys []int, salted 
 	for _, tm := range terms {
 		split := len(tm.point) - p.FinalVars
 		e := evalEq(tm.point[:split], allAlphas[tm.offset:])
-		v := proof.Final.Evaluate(tm.point[split:], nil)
+		var v fr.Element
+		switch {
+		case tm.logL > 0:
+			// tail = pow(y^(2^split), m_M) and y^(2^split) = ω_(logL−split)^idx
+			v = finalAt(tm.logL-split, tm.idx, tm.point[split:])
+		case tm.atIndex:
+			// the tail is the hypercube point of the low m_M bits of idx
+			v = proof.Final[tm.idx&(len(proof.Final)-1)]
+		default:
+			v = proof.Final.Evaluate(tm.point[split:], nil)
+		}
 		e.Mul(&e, &v).Mul(&e, &tm.coef)
 		sum.Add(&sum, &e)
 	}

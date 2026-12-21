@@ -90,8 +90,20 @@
 //   - WHIR rate ρ = 1/4 and folding k = 3 (fork commit f1a07b99), was
 //     ρ = 1/8, k = 4; the query counts rise so that every error term stays
 //     below 2^−128.
+//   - prover speed-ups that change neither the transcript nor the proofs:
+//     WHIR query constraints through FFTs (fork commit 2738fa59), Gruen's eq
+//     factoring in the PIOP sumchecks (c0f4a9d0), factored form weights with
+//     fused values and combination (d43eba43);
 //   - the optional pool of precomputed opening masks (maskpool.go; fork
-//     commit 2afdc008); without masks in the pool the prover is unchanged.
+//     commit 2a8a7a46); without masks in the pool the prover is unchanged.
+//   - Merkle multi-proofs for the WHIR query openings (fork commit f5f3ccbc):
+//     one list of nodes per tree and round instead of one path per query;
+//     proof format version 6.
+//   - WHIR early stopping (fork commit f219edb6): no further iteration once
+//     at most maxFinalVars = 7 variables remain, the final polynomial (up to
+//     2^7 values) is sent instead; the threshold is bound into the
+//     verifying-key digest and encoding (format version 6), and the verifier
+//     reads the final polynomial on a subgroup off one small FFT.
 //
 // # Security status
 //
@@ -118,10 +130,11 @@ import (
 	"github.com/LFDT-Panurus/panurus-labs/x/token/core/zkatsnark/nogh/v1/crypto/internal/hyperplonk/internal/whir"
 )
 
-// Fixed parameters (docs/hyperplonk/PLAN.md, D1, D7).
+// Fixed parameters (docs/hyperplonk/PLAN.md, D1, D7, D10).
 const (
 	logInvRate   = 2   // ρ = 1/4 (D7: measured best trade-off, PLAN.md)
 	folding      = 3   // k
+	maxFinalVars = 7   // early stopping: f̂_M has at most 2^7 coefficients (D10)
 	securityBits = 128 // every round-by-round error ≤ 2^−128
 )
 
@@ -193,7 +206,7 @@ type Proof struct {
 
 // params returns the WHIR parameters: all polynomials have μ+2 variables.
 func (vk *VerifyingKey) params() (whir.Params, error) {
-	p, err := whir.NewParams(vk.NumVars+2, logInvRate, folding, securityBits, vk.Regime)
+	p, err := whir.NewParams(vk.NumVars+2, logInvRate, folding, maxFinalVars, securityBits, vk.Regime)
 	if err != nil {
 		return p, ErrTooLarge
 	}
@@ -205,9 +218,9 @@ func (vk *VerifyingKey) params() (whir.Params, error) {
 // first thing absorbed into the transcript.
 func (vk *VerifyingKey) digest() [sha256.Size]byte {
 	h := sha256.New()
-	h.Write([]byte("gnark/hyperplonk/bn254/vk/v7"))
-	var hdr [48]byte
-	for i, v := range []int{vk.NumVars, vk.NbPublic, vk.mode(), logInvRate, folding, securityBits} {
+	h.Write([]byte("gnark/hyperplonk/bn254/vk/v8"))
+	var hdr [56]byte
+	for i, v := range []int{vk.NumVars, vk.NbPublic, vk.mode(), logInvRate, folding, maxFinalVars, securityBits} {
 		binary.BigEndian.PutUint64(hdr[8*i:], uint64(v)) //nolint:gosec // non-negative and bounded by the circuit size
 	}
 	h.Write(hdr[:])
@@ -250,7 +263,7 @@ func (vk *VerifyingKey) index() *piop.Index {
 // the first iteration and blindingSlack further values.
 func minRows(regime Regime) (int, error) {
 	for mu := 1; mu <= 20; mu++ {
-		p, err := whir.NewParams(mu+2, logInvRate, folding, securityBits, regime)
+		p, err := whir.NewParams(mu+2, logInvRate, folding, maxFinalVars, securityBits, regime)
 		if err != nil {
 			return 0, err
 		}

@@ -5,6 +5,8 @@
 package hyperplonk
 
 import (
+	"bytes"
+	"fmt"
 	"sort"
 	"testing"
 	"time"
@@ -617,5 +619,78 @@ func TestRotateAndSalt(t *testing.T) {
 	proof2, _ := proveWires(f.pk, f.public, f.w)
 	if string(proof.PIOP.WCommit) == string(proof2.PIOP.WCommit) || proof.Opening.MaskRoot == proof2.Opening.MaskRoot {
 		t.Fatal("commitments repeat across proofs")
+	}
+}
+
+// The WHIR parameters of every supported size pass Check in both regimes,
+// and the final polynomial stays within maxFinalVars variables.
+func TestParamsAllSizes(t *testing.T) {
+	for _, regime := range []Regime{UniqueDecoding, Johnson} {
+		for mu := 1; mu <= MaxLogSize; mu++ {
+			vk := &VerifyingKey{NumVars: mu, Regime: regime}
+			p, err := vk.params()
+			if err != nil {
+				t.Fatalf("μ=%d %v: %v", mu, regime, err)
+			}
+			if p.MaxFinalVars != maxFinalVars || p.FinalVars > max(maxFinalVars, folding-1) || 1<<p.FinalVars > maxFinal {
+				t.Fatalf("μ=%d %v: final polynomial in %d variables", mu, regime, p.FinalVars)
+			}
+		}
+	}
+}
+
+// Early stopping end to end: at 2^11 rows (m = 13) the schedule stops after
+// two WHIR iterations with a final polynomial of 2^7 values; at 2^12 rows
+// (m = 14) after three, with 2^5 values. Honest proofs verify with and
+// without zero knowledge, survive encoding, and a final polynomial changed or
+// of another length is rejected. (A single iteration needs m ≤ 10, below
+// the least number of rows; whir.TestEarlyStopping covers it.)
+func TestEarlyStoppingEndToEnd(t *testing.T) {
+	var one fr.Element
+	one.SetOne()
+	for _, tc := range []struct{ mu, rounds, final int }{{11, 2, 7}, {12, 3, 5}} {
+		mu := tc.mu
+		n := 1<<(mu-1) - 8
+		for _, regime := range []Regime{UniqueDecoding, Johnson} {
+			for _, opts := range [][]SetupOption{nil, {WithoutZeroKnowledge()}} {
+				f := newFixtureFor(t, regime, &chain{N: n}, &chain{N: n, X: 3, Out: chainValue(3, n)}, opts...)
+				name := fmt.Sprintf("μ=%d %v noZK=%v", f.vk.NumVars, regime, f.vk.NoZK)
+				p, _ := f.vk.params()
+				if f.vk.NumVars != mu || len(p.Rounds) != tc.rounds || p.FinalVars != tc.final {
+					t.Fatalf("%s: %d rounds, final in %d variables", name, len(p.Rounds), p.FinalVars)
+				}
+				proof, err := proveWires(f.pk, f.public, f.w)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(proof.Opening.Final) != 1<<tc.final {
+					t.Fatalf("%s: final polynomial of %d values", name, len(proof.Opening.Final))
+				}
+				var buf bytes.Buffer
+				if _, err := proof.WriteTo(&buf); err != nil {
+					t.Fatal(err)
+				}
+				var back Proof
+				if _, err := back.ReadFrom(&buf); err != nil {
+					t.Fatal(err)
+				}
+				if err := Verify(&back, f.vk, f.public); err != nil {
+					t.Fatalf("%s: honest proof rejected: %v", name, err)
+				}
+				final := proof.Opening.Final
+				for change, bad := range map[string]polynomial.MultiLin{
+					"one value changed":  append(final[:len(final)-1:len(final)-1], *new(fr.Element).Add(&final[len(final)-1], &one)),
+					"one value short":    final[:len(final)-1],
+					"one value more":     append(final.Clone(), one),
+					"in fewer variables": final[:len(final)/2],
+				} {
+					proof.Opening.Final = bad
+					if Verify(proof, f.vk, f.public) == nil {
+						t.Errorf("%s: final polynomial with %s accepted", name, change)
+					}
+				}
+				proof.Opening.Final = final
+			}
+		}
 	}
 }

@@ -5,6 +5,7 @@
 package whir
 
 import (
+	"fmt"
 	"math/bits"
 	"testing"
 
@@ -38,7 +39,7 @@ func randomPoint(n int) []fr.Element {
 
 func mustParams(t *testing.T, m int, regime Regime) Params {
 	t.Helper()
-	p, err := NewParams(m, 3, 4, 128, regime)
+	p, err := NewParams(m, 3, 4, 0, 128, regime)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1046,7 +1047,7 @@ func (f *fixedChallenger) Challenge(string) fr.Element {
 func TestBlindedWordStaysHidden(t *testing.T) {
 	const m, pad = 11, 64
 	n := 1 << (m - 2)
-	p, err := NewParams(m, 3, 4, 20, UniqueDecoding)
+	p, err := NewParams(m, 3, 4, 0, 20, UniqueDecoding)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1192,4 +1193,70 @@ func leaves(codeword []fr.Element, k int) [][]fr.Element {
 	})
 
 	return out
+}
+
+// Early stopping: honest proofs verify for several sizes and thresholds,
+// with and without the mask; the final polynomial has 2^FinalVars values,
+// and a changed, longer or shorter final polynomial is rejected.
+func TestEarlyStopping(t *testing.T) {
+	var one fr.Element
+	one.SetOne()
+	plainOpen := func(tr Transcript, p Params, cs []*Committed, forms []Form, values [][]fr.Element) (*Proof, error) {
+		return OpenBatchPlain(tr, p, cs, forms, nil, values)
+	}
+	for _, regime := range []Regime{UniqueDecoding, Johnson} {
+		for _, maxFinal := range []int{0, 4, 7} {
+			for _, m := range []int{2, 5, 9, 13} {
+				p, err := NewParams(m, 2, 3, maxFinal, 128, regime)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c1, _ := CommitSalted(p, randomTable(m), randomTable(m))
+				c2, _ := CommitSalted(p, randomTable(m))
+				cs := []*Committed{c1, c2}
+				roots := []Digest{c1.Root, c2.Root}
+				nb, salted := []int{2, 1}, []bool{true, true}
+				forms := Points([][]fr.Element{randomPoint(m), randomPoint(m)})
+				values := Evaluations(cs, forms)
+				for _, masked := range []bool{true, false} {
+					name := fmt.Sprintf("m=%d maxFinal=%d %v masked=%v", m, maxFinal, regime, masked)
+					open, verify := OpenBatch, VerifyBatch
+					if !masked {
+						open, verify = plainOpen, VerifyBatchPlain
+					}
+					proof, err := open(transcript.New("test"), p, cs, forms, values)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(proof.Final) != 1<<p.FinalVars || len(proof.Rounds) != len(p.Rounds)-1 {
+						t.Fatalf("%s: final %d values, %d rounds", name, len(proof.Final), len(proof.Rounds))
+					}
+					check := func(proof *Proof) error {
+						return verify(transcript.New("test"), p, roots, nb, salted, forms, values, proof)
+					}
+					if err := check(proof); err != nil {
+						t.Fatalf("%s: honest proof rejected: %v", name, err)
+					}
+					changed := cloneProof(proof)
+					last := &changed.Final[len(changed.Final)-1]
+					last.Add(last, &one)
+					// the final polynomial is absorbed before the final queries are
+					// drawn, so the rejecting check may be any of them
+					if check(changed) == nil {
+						t.Fatalf("%s: changed final polynomial accepted", name)
+					}
+					longer := cloneProof(proof)
+					longer.Final = append(longer.Final, longer.Final...)
+					if err := check(longer); !errors.Is(err, ErrProofShape) {
+						t.Fatalf("%s: final polynomial of twice the size: got %v", name, err)
+					}
+					shorter := cloneProof(proof)
+					shorter.Final = shorter.Final[:len(shorter.Final)-1]
+					if err := check(shorter); !errors.Is(err, ErrProofShape) {
+						t.Fatalf("%s: final polynomial one value short: got %v", name, err)
+					}
+				}
+			}
+		}
+	}
 }

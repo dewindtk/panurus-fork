@@ -39,9 +39,10 @@ const MaxLogSize = 17
 
 // Format versions. Proofs moved to 6 with Merkle multi-proofs (one list of
 // nodes per tree and round instead of one path per query; each distinct
-// position opened once); the key encodings did not change.
+// position opened once); keys moved to 6 with the early-stopping threshold
+// maxFinalVars in the verifying key.
 const (
-	versionKey   = 5
+	versionKey   = 6
 	versionProof = 6
 )
 
@@ -67,9 +68,12 @@ const (
 	maxLeaf    = 1024                 // field elements per leaf
 	maxPath    = 64                   // depth of a Merkle tree
 	maxNodes   = maxQueries * maxPath // multi-proof nodes per tree, at most one path per opening
-	maxFinal   = 256                  // values of the final polynomial
 	readChunk  = 1 << 12
 )
+
+// maxFinal bounds the values of the final polynomial: whir.Params.Check
+// allows at most 2^max(maxFinalVars, k − 1) (early stopping, PLAN.md D10).
+const maxFinal = 1 << max(maxFinalVars, folding)
 
 type writer struct {
 	w   io.Writer
@@ -227,6 +231,7 @@ func (vk *VerifyingKey) write(w *writer) {
 	w.u32(vk.NumVars)
 	w.u32(vk.NbPublic)
 	w.u32(vk.mode())
+	w.u32(maxFinalVars)
 	w.bytes(vk.Circuit[:])
 	w.bytes(vk.Root[:])
 }
@@ -238,6 +243,11 @@ func (vk *VerifyingKey) read(r *reader) {
 	vk.Regime, vk.NoZK = Regime(mode&^flagNoZK), mode&flagNoZK != 0
 	if r.err == nil && vk.Regime > Johnson {
 		r.fail("unknown regime")
+	}
+	// the early-stopping threshold of WHIR is fixed; a key made for another
+	// one belongs to another proof format and is rejected
+	if v := r.u32(1 << 8); r.err == nil && v != maxFinalVars {
+		r.fail("unsupported WHIR final size")
 	}
 	r.bytes(vk.Circuit[:])
 	r.bytes(vk.Root[:])
