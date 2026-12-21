@@ -46,10 +46,15 @@
 // too. What the first-iteration queries reveal of each committed word is
 // t₀·2^k positions; a caller that needs secrecy must commit to words that
 // are uniform on that many positions (zero-knowledge encoding, Prop. 3.19 of
-// the same paper) and use salted leaves.
+// the same paper) and use salted leaves. The positions are opened with Merkle
+// multi-proofs (merkle.go): the inner nodes sent are a subset of the
+// positions' authentication paths and depend on the set of positions only,
+// so they reveal nothing beyond what individual paths would.
 package whir
 
 import (
+	"slices"
+
 	"github.com/hyperledger-labs/fabric-smart-client/pkg/utils/errors"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
@@ -170,19 +175,27 @@ func (c *Committed) NbPolys() int { return len(c.tables) }
 
 // Query is the opening of one position of an oracle. The oracle of the first
 // iteration is the virtual combination of all committed polynomials, so its
-// opening has one leaf and one path per commitment; later oracles have one.
-// The position is derived from the transcript by the verifier.
+// opening has one leaf per commitment; later oracles have one.
 type Query struct {
 	Leaves [][]fr.Element
-	Paths  [][]Digest
 	Salts  [][]byte // per commitment: the leaf's salt, or empty
+}
+
+// Opening opens an oracle at the positions the verifier drew from the
+// transcript. Positions are drawn with replacement; each distinct position is
+// opened once: Queries holds one entry per distinct position, in increasing
+// order of position. Nodes[t] is the Merkle multi-proof of tree t for these
+// positions (see multiPath), in place of one authentication path per query.
+type Opening struct {
+	Queries []Query
+	Nodes   [][]Digest // per commitment
 }
 
 // RoundProof holds the messages of iteration i ≥ 1.
 type RoundProof struct {
 	Root     Digest         // commitment to f_i
 	OOD      fr.Element     // f̂_i at the out-of-domain point
-	Queries  []Query        // openings of f_{i−1}
+	Opening  Opening        // openings of f_{i−1}
 	Sumcheck [][]fr.Element // k_i sumcheck rounds
 }
 
@@ -194,12 +207,12 @@ type Proof struct {
 	Initial      [][]fr.Element      // k₀ sumcheck rounds
 	Rounds       []RoundProof        // iterations 1..M−1
 	Final        polynomial.MultiLin // f̂_M on the hypercube
-	FinalQueries []Query             // openings of f_{M−1}
+	FinalOpening Opening             // openings of f_{M−1}
 }
 
 var (
 	ErrProofShape = errors.New("whir: proof has the wrong shape")
-	ErrMerkle     = errors.New("whir: Merkle path does not match the commitment")
+	ErrMerkle     = errors.New("whir: Merkle multi-proof does not match the commitment")
 	ErrFold       = errors.New("whir: final polynomial disagrees with the folded oracle")
 	ErrConstraint = errors.New("whir: final polynomial does not satisfy the constraints")
 )
@@ -716,7 +729,7 @@ func openBatch(tr Transcript, p Params, cs []*Committed, forms []Form, ws *FormW
 		// shift queries on f_{i−1} and combination challenge
 		idx := queryIndices(tr, rPrev.Queries, rPrev.Leaves())
 		gamma := tr.Challenge("whir/gamma")
-		rp.Queries = openQueries(prev, rPrev.Fold, idx)
+		rp.Opening = openQueries(prev, rPrev.Fold, idx)
 
 		// W_i = W_{i−1}(α_{i−1}, ·) + Σ_j γ^(j+1)·eq(pow(z_j), ·): z_0 is the
 		// out-of-domain point, z_j = y = (ω^ix)^(2^k) ∈ L_{i−1}^(2^k) for j ≥ 1
@@ -738,7 +751,7 @@ func openBatch(tr Transcript, p Params, cs []*Committed, forms []Form, ws *FormW
 	lastRound := p.Rounds[len(p.Rounds)-1]
 	proof.Final = tables[0].Clone()
 	tr.AppendElements("whir/final", proof.Final...)
-	proof.FinalQueries = openQueries(prev, lastRound.Fold, queryIndices(tr, lastRound.Queries, lastRound.Leaves()))
+	proof.FinalOpening = openQueries(prev, lastRound.Fold, queryIndices(tr, lastRound.Queries, lastRound.Leaves()))
 
 	return proof, nil
 }
@@ -790,21 +803,34 @@ func queryIndices(tr Transcript, t, nbLeaves int) []int {
 	return idx
 }
 
-func openQueries(cs []*Committed, k int, idx []int) []Query {
-	q := make([]Query, len(idx))
-	for j, i := range idx {
+// distinct returns the distinct positions of idx in increasing order.
+func distinct(idx []int) []int {
+	s := slices.Clone(idx)
+	slices.Sort(s)
+
+	return slices.Compact(s)
+}
+
+// openQueries opens the commitments cs, folding k, at the positions idx: one
+// Query per distinct position and one multi-proof per tree.
+func openQueries(cs []*Committed, k int, idx []int) Opening {
+	pos := distinct(idx)
+	o := Opening{Queries: make([]Query, len(pos)), Nodes: make([][]Digest, len(cs))}
+	for j, i := range pos {
 		for _, c := range cs {
-			q[j].Leaves = append(q[j].Leaves, c.leaf(k, i))
-			q[j].Paths = append(q[j].Paths, c.tree.path(i))
+			o.Queries[j].Leaves = append(o.Queries[j].Leaves, c.leaf(k, i))
 			var salt []byte
 			if c.salts != nil {
 				salt = c.salts[i]
 			}
-			q[j].Salts = append(q[j].Salts, salt)
+			o.Queries[j].Salts = append(o.Queries[j].Salts, salt)
 		}
 	}
+	for t, c := range cs {
+		o.Nodes[t] = c.tree.multiPath(pos)
+	}
 
-	return q
+	return o
 }
 
 func checkShape(p Params, nbPolys int, forms []Form, values [][]fr.Element) error {
@@ -947,42 +973,57 @@ func single(root Digest) oracle {
 	return oracle{[]Digest{root}, []int{1}, []fr.Element{one}, []bool{false}}
 }
 
-// checkQueries verifies the openings of an oracle with parameters r and
-// returns the folded values Fold(f, alphas)(y_j) and the points y_j.
-func checkQueries(o oracle, r Round, idx []int, queries []Query, alphas []fr.Element) ([]fr.Element, []fr.Element, error) {
-	if len(queries) != len(idx) {
+// checkQueries verifies the openings of an oracle with parameters r at the
+// drawn positions idx and returns, for each draw j, the folded value
+// Fold(f, alphas)(y_j) and the point y_j. A position drawn twice is opened
+// once and gives the same value to both draws.
+func checkQueries(o oracle, r Round, idx []int, op Opening, alphas []fr.Element) ([]fr.Element, []fr.Element, error) {
+	pos := distinct(idx)
+	if len(op.Queries) != len(pos) || len(op.Nodes) != len(o.roots) {
 		return nil, nil, ErrProofShape
 	}
 	size := 1 << r.Fold
-	vals := make([]fr.Element, len(idx))
-	ys := make([]fr.Element, len(idx))
-	combined := make([]fr.Element, size)
-	var t fr.Element
-	for j, ix := range idx {
-		q := queries[j]
-		if len(q.Leaves) != len(o.roots) || len(q.Paths) != len(o.roots) || len(q.Salts) != len(o.roots) {
+	for _, q := range op.Queries {
+		if len(q.Leaves) != len(o.roots) || len(q.Salts) != len(o.roots) {
 			return nil, nil, ErrProofShape
 		}
-		for i := range combined {
-			combined[i].SetZero()
-		}
-		poly := 0
 		for tree := range o.roots {
-			leaf := q.Leaves[tree]
-			if len(leaf) != o.widths[tree]*size {
+			if len(q.Leaves[tree]) != o.widths[tree]*size {
 				return nil, nil, ErrProofShape
 			}
 			salt := q.Salts[tree]
 			if o.salted[tree] != (len(salt) == SaltSize) || (!o.salted[tree] && len(salt) != 0) {
 				return nil, nil, ErrProofShape
 			}
-			if !o.salted[tree] {
-				salt = nil
+		}
+	}
+
+	// every tree: the opened leaves and its multi-proof give its root
+	hashes := make([]Digest, len(pos))
+	for tree := range o.roots {
+		for u, q := range op.Queries {
+			var salt []byte
+			if o.salted[tree] {
+				salt = q.Salts[tree]
 			}
-			if !verifyPath(o.roots[tree], r.Leaves(), ix, leaf, salt, q.Paths[tree]) {
-				return nil, nil, ErrMerkle
-			}
-			// the oracle's value is the combination of the polynomials' values
+			hashes[u] = hashLeaf(q.Leaves[tree], salt)
+		}
+		if !verifyMultiPath(o.roots[tree], r.Leaves(), pos, hashes, op.Nodes[tree]) {
+			return nil, nil, ErrMerkle
+		}
+	}
+
+	folded := make([]fr.Element, len(pos))
+	combined := make([]fr.Element, size)
+	var t fr.Element
+	for u, q := range op.Queries {
+		for i := range combined {
+			combined[i].SetZero()
+		}
+		// the oracle's value is the combination of the polynomials' values
+		poly := 0
+		for tree := range o.roots {
+			leaf := q.Leaves[tree]
 			for w := range o.widths[tree] {
 				for i := range size {
 					t.Mul(&o.coefs[poly], &leaf[w*size+i])
@@ -991,7 +1032,13 @@ func checkQueries(o oracle, r Round, idx []int, queries []Query, alphas []fr.Ele
 				poly++
 			}
 		}
-		vals[j] = foldLeaf(combined, alphas, r.LogDomain, ix)
+		folded[u] = foldLeaf(combined, alphas, r.LogDomain, pos[u])
+	}
+	vals := make([]fr.Element, len(idx))
+	ys := make([]fr.Element, len(idx))
+	for j, ix := range idx {
+		u, _ := slices.BinarySearch(pos, ix)
+		vals[j] = folded[u]
 		ys[j] = domainElement(r.LogDomain-r.Fold, ix)
 	}
 
@@ -1128,7 +1175,7 @@ func verifyBatch(tr Transcript, p Params, roots []Digest, nbPolys []int, salted 
 			rec.Leaves = idx
 		}
 
-		folded, ys, err := checkQueries(prev, rPrev, idx, rp.Queries, alphas)
+		folded, ys, err := checkQueries(prev, rPrev, idx, rp.Opening, alphas)
 		if err != nil {
 			return errors.Errorf("whir: iteration %d: %w", i, err)
 		}
@@ -1162,7 +1209,7 @@ func verifyBatch(tr Transcript, p Params, roots []Digest, nbPolys []int, salted 
 	if rec != nil && len(p.Rounds) == 1 {
 		rec.Leaves = idx
 	}
-	folded, ys, err := checkQueries(prev, last, idx, proof.FinalQueries, alphas)
+	folded, ys, err := checkQueries(prev, last, idx, proof.FinalOpening, alphas)
 	if err != nil {
 		return errors.Errorf("whir: final queries: %w", err)
 	}

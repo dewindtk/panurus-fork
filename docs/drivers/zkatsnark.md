@@ -25,8 +25,8 @@ a single abstraction, `crypto/backend.ProofSystemBackend`
 | `groth16`     | BLS12-381, BN254 | R1CS | per circuit | ~164 B |
 | `plonk`       | BLS12-381, BN254 | SparseR1CS | universal KZG SRS | ~520 B |
 | `plonkfri`    | BN254 only       | SparseR1CS | none (transparent) | ~841 KiB |
-| `hyperplonk`  | BN254 only       | SparseR1CS | none (transparent) | ~890 KiB |
-| `hyperplonk-nozk` | BN254 only   | SparseR1CS | none (transparent) | ~739 KiB (not zero-knowledge, measurement only) |
+| `hyperplonk`  | BN254 only       | SparseR1CS | none (transparent) | ~592 KiB |
+| `hyperplonk-nozk` | BN254 only   | SparseR1CS | none (transparent) | ~493 KiB (not zero-knowledge, measurement only) |
 
 ### `plonkfri`
 
@@ -141,11 +141,15 @@ externally reviewed**, so treat it as experimental.
   | | Proof | Prove | Verify | Verifying key | Proving key |
   |---|---|---|---|---|---|
   | `plonkfri`   | 841 KiB  | 188 ms | 1.9 ms  | 172 B | ~2.9 MiB |
-  | `hyperplonk` | 890 KiB  | 103 ms | 4.4 ms  | 81 B  | ~4.5 MiB |
+  | `hyperplonk` | 592 KiB  | 96 ms  | 4.0 ms  | 81 B  | ~4.5 MiB |
 
-  Proving is about 1.8x faster than `plonkfri`; verifying is about 2.3x slower and proofs about 6 % larger.
+  Proving is about 2x faster than `plonkfri`; verifying is about 2.1x slower and proofs about 30 % smaller.
   WHIR runs at rate ρ = 1/4 with folding k = 3 (fork commit `f1a07b99`): against ρ = 1/8, k = 4, measured back to back,
   proving is about 16 % faster and proofs 11 % smaller at the same 128-bit bound; verifying is unchanged.
+  Query openings are Merkle multi-proofs (fork commit `47b65d1b`): per tree and round the proof sends the
+  nodes needed to recompute the root from all opened leaves together, each once, instead of one authentication path
+  per query, and each distinct position is opened once. Measured back to back against one path per query: proofs
+  891 → 592 KiB, verifying 4.5 → 4.0 ms, proving unchanged.
 - **Resource limits.** As for `plonkfri`, operators must raise `maxRequestBytes` and `maxActionBytes`; the test
   fixtures use the same limits for both systems (`testutils.ResourceLimitsFor`).
 
@@ -166,8 +170,8 @@ about 13 MiB of memory at 2^14 rows.
 #### Serialization
 
 Keys and proofs are encoded by `crypto/internal/hyperplonk/bn254`. Every object starts with a 4-byte magic and a
-version byte; field elements must be canonical; every length is checked against a fixed bound before allocation;
-keys above 2^17 rows are rejected (`MaxLogSize`). `ProvingKey.ReadFrom` recomputes the commitment and rejects a key
+version byte (proofs: version 6, with Merkle multi-proofs; keys: version 5); field elements must be canonical; every
+length is checked against a fixed bound before allocation; keys above 2^17 rows are rejected (`MaxLogSize`). `ProvingKey.ReadFrom` recomputes the commitment and rejects a key
 that does not match its verifying key. `FuzzHyperPlonkVerifyNoPanic` and `FuzzNewKeysNoPanic` (through the backend)
 and `FuzzProofReadFrom` (on the decoder) cover them; see `.github/workflows/nightly-fuzz.yml`.
 
@@ -196,8 +200,8 @@ Measured on the same 2^14-row circuit as the `hyperplonk` table above:
 
 | | Proof | Prove | Verify |
 |---|---|---|---|
-| `hyperplonk`      | 890 KiB  | 103 ms | 4.4 ms |
-| `hyperplonk-nozk` | 739 KiB  | 85 ms  | 3.4 ms |
+| `hyperplonk`      | 592 KiB  | 96 ms  | 4.0 ms |
+| `hyperplonk-nozk` | 493 KiB  | 75 ms  | 3.0 ms |
 
 Select it with `p.ProofSystem = "hyperplonk-nozk"`, or with `-proof_system=hyperplonk-nozk` in the validator
 benchmarks.

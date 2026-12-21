@@ -124,36 +124,103 @@ func hashCodewordLeaf(codewords [][]fr.Element, k, i int, salt []byte) Digest {
 
 func (t *merkleTree) root() Digest { return t.levels[len(t.levels)-1][0] }
 
-// path returns the sibling hashes from leaf idx up to the root.
-func (t *merkleTree) path(idx int) []Digest {
-	p := make([]Digest, 0, len(t.levels)-1)
+// Merkle multi-proofs
+//
+// The verifier opens several leaves of one tree at once. Their authentication
+// paths share nodes: two paths meet at their lowest common ancestor and are
+// identical above it, and where both children of a node lie on paths, the
+// node is computed from them and its sibling is not needed. A multi-proof
+// sends each needed node once ("path pruning", which the WHIR reference
+// implementation uses: ePrint 2024/1586, §6.1; also called an Octopus proof).
+//
+// Format. For the strictly increasing positions idx, the nodes are ordered by
+// level, from the leaves up, and within a level by increasing position. At
+// each level the nodes on a path from an opened leaf to the root are
+// "active"; for every active node whose sibling is not active, the sibling
+// is sent. The list is therefore a deterministic function of the set of
+// positions, and each node in it is the sibling of a node on some path:
+// it appears in the authentication path of that leaf. The multi-proof is a
+// subset of the union of the individual paths, so it reveals nothing that
+// the individual paths did not (with salted leaves, the hash of an unopened
+// leaf still hides its content).
+//
+// Binding. The verifier recomputes every active node from the opened leaves
+// and the supplied nodes, and compares the top one with the root. For each
+// opened leaf, the siblings it used along the way (supplied or recomputed)
+// form an authentication path that verifyPath would accept for that leaf. An
+// accepting multi-proof for a wrong leaf thus gives an accepting single path
+// for it, and from that, as for single paths, a collision of the hash
+// (leaves and inner nodes are hashed with different prefixes). The binding
+// is the same as with individual paths, for every leaf at once.
+
+// multiPath returns the multi-proof of the leaves at the strictly increasing
+// positions idx.
+func (t *merkleTree) multiPath(idx []int) []Digest {
+	var out []Digest
+	pos := append([]int(nil), idx...)
 	for _, level := range t.levels[:len(t.levels)-1] {
-		p = append(p, level[idx^1])
-		idx >>= 1
+		next := pos[:0]
+		for i := 0; i < len(pos); i++ {
+			p := pos[i]
+			if p&1 == 0 && i+1 < len(pos) && pos[i+1] == p+1 {
+				i++ // both children are active: the parent is computed
+			} else {
+				out = append(out, level[p^1])
+			}
+			next = append(next, p>>1)
+		}
+		pos = next
 	}
 
-	return p
+	return out
 }
 
-// verifyPath checks that leaf sits at position idx of a tree with nbLeaves
-// leaves and the given root.
-func verifyPath(root Digest, nbLeaves, idx int, leaf []fr.Element, salt []byte, path []Digest) bool {
-	depth := 0
-	for 1<<depth < nbLeaves {
-		depth++
-	}
-	if len(path) != depth || idx < 0 || idx >= nbLeaves {
+// verifyMultiPath checks that the leaves with hashes leafHashes sit at the
+// positions idx of a tree with nbLeaves leaves (a power of two) and the given
+// root, given their multi-proof nodes. The positions must be strictly
+// increasing and in range, and nodes must be exactly the list multiPath
+// returns: a missing or a surplus node rejects. No positions and no nodes
+// prove nothing and are accepted.
+func verifyMultiPath(root Digest, nbLeaves int, idx []int, leafHashes, nodes []Digest) bool {
+	if nbLeaves < 1 || nbLeaves&(nbLeaves-1) != 0 || len(idx) != len(leafHashes) {
 		return false
 	}
-	cur := hashLeaf(leaf, salt)
-	for _, sib := range path {
-		if idx&1 == 0 {
-			cur = hashNode(cur, sib)
-		} else {
-			cur = hashNode(sib, cur)
+	if len(idx) == 0 {
+		return len(nodes) == 0
+	}
+	prev := -1
+	for _, x := range idx {
+		if x <= prev || x >= nbLeaves {
+			return false
 		}
-		idx >>= 1
+		prev = x
+	}
+	pos := append([]int(nil), idx...)
+	cur := append([]Digest(nil), leafHashes...)
+	used := 0
+	for n := nbLeaves; n > 1; n >>= 1 {
+		k := 0 // active nodes of the next level; k ≤ i, so pos and cur are reused in place
+		for i := 0; i < len(pos); i++ {
+			p := pos[i]
+			var h Digest
+			switch {
+			case p&1 == 0 && i+1 < len(pos) && pos[i+1] == p+1:
+				h = hashNode(cur[i], cur[i+1])
+				i++
+			case used == len(nodes):
+				return false
+			case p&1 == 0:
+				h = hashNode(cur[i], nodes[used])
+				used++
+			default:
+				h = hashNode(nodes[used], cur[i])
+				used++
+			}
+			cur[k], pos[k] = h, p>>1
+			k++
+		}
+		pos, cur = pos[:k], cur[:k]
 	}
 
-	return cur == root
+	return used == len(nodes) && cur[0] == root
 }

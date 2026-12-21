@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"io"
 	"math/rand"
+	"runtime"
 	"testing"
 
 	"github.com/hyperledger-labs/fabric-smart-client/pkg/utils/errors"
@@ -16,6 +18,7 @@ import (
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 
 	"github.com/LFDT-Panurus/panurus-labs/x/token/core/zkatsnark/nogh/v1/crypto/internal/hyperplonk/internal/rnd"
+	"github.com/LFDT-Panurus/panurus-labs/x/token/core/zkatsnark/nogh/v1/crypto/internal/hyperplonk/internal/whir"
 )
 
 func encodeProof(tb testing.TB, p *Proof) []byte {
@@ -216,6 +219,83 @@ func TestHugeLengthsAreRejected(t *testing.T) {
 	copy(mut[off:], []byte{0xff, 0xff, 0xff, 0xff})
 	if _, err := new(Proof).ReadFrom(bytes.NewReader(mut)); !errors.Is(err, ErrInvalidProof) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// The lengths of an opening (positions, trees, leaf and salt lengths,
+// multi-proof nodes) are bounded, and a large declared length followed by
+// little data allocates little.
+func TestOpeningLengthsAreBounded(t *testing.T) {
+	u32 := func(vs ...uint32) []byte {
+		var b []byte
+		for _, v := range vs {
+			b = binary.BigEndian.AppendUint32(b, v)
+		}
+
+		return b
+	}
+	cases := map[string][]byte{
+		"too many positions":     u32(maxQueries+1, 1),
+		"too many trees":         u32(1, maxTrees+1),
+		"leaf too long":          u32(1, 1, maxLeaf+1, 0),
+		"salt of the wrong size": u32(1, 1, 4, 5),
+		"salt too long":          u32(1, 1, 4, whir.SaltSize+1),
+		"too many nodes":         u32(0, 1, 4, 0, maxNodes+1),
+		"largest opening, no data": u32(maxQueries, maxTrees,
+			maxLeaf, whir.SaltSize, maxLeaf, whir.SaltSize, maxLeaf, whir.SaltSize, maxLeaf, whir.SaltSize,
+			maxLeaf, whir.SaltSize, maxLeaf, whir.SaltSize, maxLeaf, whir.SaltSize, maxLeaf, whir.SaltSize),
+		"most nodes, no data": u32(0, 1, 4, 0, maxNodes),
+		"one node short":      append(u32(0, 1, 4, 0, 2), make([]byte, 32)...),
+		"truncated salt":      append(append(u32(1, 1, 1, whir.SaltSize), make([]byte, 32)...), 1, 2, 3),
+	}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for name, enc := range cases {
+		r := &reader{r: bytes.NewReader(enc)}
+		readOpening(r)
+		if r.err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 1<<20 {
+		t.Fatalf("decoding the malformed openings allocated %d bytes", alloc)
+	}
+	// and a well-formed one round-trips
+	o := whir.Opening{
+		Queries: []whir.Query{{Leaves: [][]fr.Element{{fr.One()}, {fr.One(), fr.One()}}, Salts: [][]byte{nil, bytes.Repeat([]byte{7}, whir.SaltSize)}}},
+		Nodes:   [][]whir.Digest{{{1}, {2}}, nil},
+	}
+	var buf bytes.Buffer
+	w := &writer{w: &buf}
+	writeOpening(w, &o)
+	r := &reader{r: bytes.NewReader(buf.Bytes())}
+	got := readOpening(r)
+	if r.err != nil || r.n != int64(buf.Len()) || len(got.Queries) != 1 || len(got.Nodes[0]) != 2 || got.Nodes[0][1] != (whir.Digest{2}) ||
+		!bytes.Equal(got.Queries[0].Salts[1], o.Queries[0].Salts[1]) || !got.Queries[0].Leaves[1][1].Equal(&o.Queries[0].Leaves[1][1]) {
+		t.Fatalf("round trip: %v", r.err)
+	}
+}
+
+// A proof whose openings cannot be encoded (leaves of one tree with
+// different lengths) is refused by WriteTo, and a proof in the format before
+// multi-proofs (version 5) is refused by ReadFrom.
+func TestOpeningEncodingIsStrict(t *testing.T) {
+	_, proof, enc := sampleProof(t)
+	old := append([]byte(nil), enc...)
+	old[4] = 5
+	if _, err := new(Proof).ReadFrom(bytes.NewReader(old)); !errors.Is(err, ErrInvalidProof) {
+		t.Fatalf("version 5: got %v", err)
+	}
+	qs := proof.Opening.Rounds[0].Opening.Queries
+	qs[1].Leaves[0] = qs[1].Leaves[0][:1]
+	if _, err := proof.WriteTo(io.Discard); !errors.Is(err, ErrInvalidProof) {
+		t.Fatalf("uneven leaves: got %v", err)
+	}
+	proof.Opening.FinalOpening.Nodes = nil
+	if _, err := proof.WriteTo(io.Discard); !errors.Is(err, ErrInvalidProof) {
+		t.Fatalf("no node lists: got %v", err)
 	}
 }
 

@@ -37,7 +37,13 @@ import (
 // polynomials of 2^(MaxLogSize+3) values at rate 1/8: about 1 GB at 17.
 const MaxLogSize = 17
 
-const version = 5
+// Format versions. Proofs moved to 6 with Merkle multi-proofs (one list of
+// nodes per tree and round instead of one path per query; each distinct
+// position opened once); the key encodings did not change.
+const (
+	versionKey   = 5
+	versionProof = 6
+)
 
 var (
 	magicVK    = [4]byte{'g', 'h', 'p', 'V'}
@@ -51,16 +57,17 @@ var ErrInvalidKey = errors.New("hyperplonk: invalid key encoding")
 // Bounds on the variable-length parts of a proof. They exceed what any
 // supported size produces (PLAN.md, D7: k = 4, at most 26 variables).
 const (
-	maxRounds  = 32   // sumcheck rounds in one message group
-	maxDegree  = 8    // values per sumcheck round
-	maxPolys   = 16   // rows of the evaluation table
-	maxPoints  = 64   // columns of the evaluation table (forms)
-	maxIter    = 32   // WHIR iterations
-	maxQueries = 1024 // openings per oracle
-	maxTrees   = 8    // commitments opened per query
-	maxLeaf    = 1024 // field elements per leaf
-	maxPath    = 64   // digests per Merkle path
-	maxFinal   = 256  // values of the final polynomial
+	maxRounds  = 32                   // sumcheck rounds in one message group
+	maxDegree  = 8                    // values per sumcheck round
+	maxPolys   = 16                   // rows of the evaluation table
+	maxPoints  = 64                   // columns of the evaluation table (forms)
+	maxIter    = 32                   // WHIR iterations
+	maxQueries = 1024                 // openings per oracle
+	maxTrees   = 8                    // commitments opened per query
+	maxLeaf    = 1024                 // field elements per leaf
+	maxPath    = 64                   // depth of a Merkle tree
+	maxNodes   = maxQueries * maxPath // multi-proof nodes per tree, at most one path per opening
+	maxFinal   = 256                  // values of the final polynomial
 	readChunk  = 1 << 12
 )
 
@@ -190,7 +197,22 @@ func (r *reader) rounds() [][]fr.Element {
 	return out
 }
 
-func (r *reader) header(magic [4]byte) {
+// digestsN reads n digests, growing the slice in bounded steps.
+func (r *reader) digestsN(n int) []whir.Digest {
+	out := make([]whir.Digest, 0, min(n, readChunk))
+	for len(out) < n && r.err == nil {
+		var d whir.Digest
+		r.bytes(d[:])
+		out = append(out, d)
+	}
+	if r.err != nil {
+		return nil
+	}
+
+	return out
+}
+
+func (r *reader) header(magic [4]byte, version byte) {
 	var b [5]byte
 	r.bytes(b[:])
 	if r.err == nil && ([4]byte(b[:4]) != magic || b[4] != version) {
@@ -228,7 +250,7 @@ func (vk *VerifyingKey) read(r *reader) {
 // WriteTo writes the binary encoding of the verifying key.
 func (vk *VerifyingKey) WriteTo(out io.Writer) (int64, error) {
 	w := &writer{w: out}
-	w.bytes(append(magicVK[:], version))
+	w.bytes(append(magicVK[:], versionKey))
 	vk.write(w)
 
 	return w.n, w.err
@@ -238,7 +260,7 @@ func (vk *VerifyingKey) WriteTo(out io.Writer) (int64, error) {
 func (vk *VerifyingKey) ReadFrom(in io.Reader) (int64, error) {
 	r := &reader{r: in}
 	var v VerifyingKey
-	r.header(magicVK)
+	r.header(magicVK, versionKey)
 	v.read(r)
 	if r.err != nil {
 		return r.n, errors.Errorf("%w: %v", ErrInvalidKey, r.err)
@@ -255,7 +277,7 @@ func (vk *VerifyingKey) ReadFrom(in io.Reader) (int64, error) {
 // and the preprocessed tables. The commitment is not stored.
 func (pk *ProvingKey) WriteTo(out io.Writer) (int64, error) {
 	w := &writer{w: out}
-	w.bytes(append(magicPK[:], version))
+	w.bytes(append(magicPK[:], versionKey))
 	pk.Vk.write(w)
 	idx := pk.index
 	w.u32(idx.Used)
@@ -274,7 +296,7 @@ func (pk *ProvingKey) WriteTo(out io.Writer) (int64, error) {
 func (pk *ProvingKey) ReadFrom(in io.Reader) (int64, error) {
 	r := &reader{r: in}
 	vk := &VerifyingKey{}
-	r.header(magicPK)
+	r.header(magicPK, versionKey)
 	vk.read(r)
 	if r.err != nil {
 		return r.n, errors.Errorf("%w: %v", ErrInvalidKey, r.err)
@@ -312,47 +334,88 @@ func (pk *ProvingKey) ReadFrom(in io.Reader) (int64, error) {
 // ---------------------------------------------------------------------------
 // Proof
 
-func writeQueries(w *writer, qs []whir.Query) {
-	w.u32(len(qs))
-	for _, q := range qs {
-		w.u32(len(q.Leaves))
-		for t := range q.Leaves {
-			w.elems(q.Leaves[t])
-			w.u32(len(q.Paths[t]))
-			for i := range q.Paths[t] {
-				w.bytes(q.Paths[t][i][:])
+// An opening is encoded as: the number of opened positions q and of trees
+// t; for each tree its leaf length and salt length; the q·t leaves and
+// salts, position by position (no length prefixes: within a tree all leaves
+// and salts have the same length); then for each tree its number of
+// multi-proof nodes and the nodes.
+
+// openingShape returns the leaf and salt lengths of each tree, and false if
+// the opening cannot be encoded: leaves or salts of one tree differ in
+// length, or a query or the node lists disagree on the number of trees.
+func openingShape(o *whir.Opening) (leafLen, saltLen []int, ok bool) {
+	trees := len(o.Nodes)
+	leafLen, saltLen = make([]int, trees), make([]int, trees)
+	for i, q := range o.Queries {
+		if len(q.Leaves) != trees || len(q.Salts) != trees {
+			return nil, nil, false
+		}
+		for t := range trees {
+			if i == 0 {
+				leafLen[t], saltLen[t] = len(q.Leaves[t]), len(q.Salts[t])
+			} else if len(q.Leaves[t]) != leafLen[t] || len(q.Salts[t]) != saltLen[t] {
+				return nil, nil, false
 			}
-			w.u32(len(q.Salts[t]))
+		}
+	}
+
+	return leafLen, saltLen, true
+}
+
+func writeOpening(w *writer, o *whir.Opening) {
+	leafLen, saltLen, _ := openingShape(o) // checked by WriteTo
+	w.u32(len(o.Queries))
+	w.u32(len(o.Nodes))
+	for t := range o.Nodes {
+		w.u32(leafLen[t])
+		w.u32(saltLen[t])
+	}
+	for _, q := range o.Queries {
+		for t := range q.Leaves {
+			for i := range q.Leaves[t] {
+				w.elem(&q.Leaves[t][i])
+			}
 			w.bytes(q.Salts[t])
+		}
+	}
+	for _, nodes := range o.Nodes {
+		w.u32(len(nodes))
+		for i := range nodes {
+			w.bytes(nodes[i][:])
 		}
 	}
 }
 
-func readQueries(r *reader) []whir.Query {
+func readOpening(r *reader) whir.Opening {
 	n := r.u32(maxQueries)
-	qs := make([]whir.Query, 0, min(n, 64))
-	for i := 0; i < n && r.err == nil; i++ {
-		var q whir.Query
-		trees := r.u32(maxTrees)
-		for t := 0; t < trees && r.err == nil; t++ {
-			q.Leaves = append(q.Leaves, r.elems(maxLeaf))
-			depth := r.u32(maxPath)
-			path := make([]whir.Digest, depth)
-			for j := range path {
-				r.bytes(path[j][:])
-			}
-			q.Paths = append(q.Paths, path)
-			var salt []byte
-			if n := r.u32(whir.SaltSize); n > 0 {
-				salt = make([]byte, n)
-				r.bytes(salt)
-			}
-			q.Salts = append(q.Salts, salt)
+	trees := r.u32(maxTrees)
+	leafLen, saltLen := make([]int, trees), make([]int, trees)
+	for t := 0; t < trees && r.err == nil; t++ {
+		leafLen[t] = r.u32(maxLeaf)
+		saltLen[t] = r.u32(whir.SaltSize)
+		if r.err == nil && saltLen[t] != 0 && saltLen[t] != whir.SaltSize {
+			r.fail("salt of %d bytes", saltLen[t])
 		}
-		qs = append(qs, q)
+	}
+	var o whir.Opening
+	o.Queries = make([]whir.Query, 0, min(n, 64))
+	for i := 0; i < n && r.err == nil; i++ {
+		q := whir.Query{Leaves: make([][]fr.Element, trees), Salts: make([][]byte, trees)}
+		for t := 0; t < trees && r.err == nil; t++ {
+			q.Leaves[t] = r.elemsN(leafLen[t])
+			if saltLen[t] > 0 {
+				q.Salts[t] = make([]byte, saltLen[t])
+				r.bytes(q.Salts[t])
+			}
+		}
+		o.Queries = append(o.Queries, q)
+	}
+	o.Nodes = make([][]whir.Digest, 0, trees)
+	for t := 0; t < trees && r.err == nil; t++ {
+		o.Nodes = append(o.Nodes, r.digestsN(r.u32(maxNodes)))
 	}
 
-	return qs
+	return o
 }
 
 // WriteTo writes the binary encoding of the proof.
@@ -360,20 +423,16 @@ func (proof *Proof) WriteTo(out io.Writer) (int64, error) {
 	if proof.PIOP == nil || proof.Opening == nil || len(proof.PIOP.WCommit) != len(whir.Digest{}) {
 		return 0, ErrInvalidProof
 	}
-	for _, o := range proof.Opening.Rounds {
-		for _, q := range o.Queries {
-			if len(q.Leaves) != len(q.Paths) || len(q.Leaves) != len(q.Salts) {
-				return 0, ErrInvalidProof
-			}
-		}
-	}
-	for _, q := range proof.Opening.FinalQueries {
-		if len(q.Leaves) != len(q.Paths) || len(q.Leaves) != len(q.Salts) {
+	for _, rp := range proof.Opening.Rounds {
+		if _, _, ok := openingShape(&rp.Opening); !ok {
 			return 0, ErrInvalidProof
 		}
 	}
+	if _, _, ok := openingShape(&proof.Opening.FinalOpening); !ok {
+		return 0, ErrInvalidProof
+	}
 	w := &writer{w: out}
-	w.bytes(append(magicProof[:], version))
+	w.bytes(append(magicProof[:], versionProof))
 
 	p := proof.PIOP
 	w.bytes(p.WCommit)
@@ -410,11 +469,11 @@ func (proof *Proof) WriteTo(out io.Writer) (int64, error) {
 	for _, rp := range o.Rounds {
 		w.bytes(rp.Root[:])
 		w.elem(&rp.OOD)
-		writeQueries(w, rp.Queries)
+		writeOpening(w, &rp.Opening)
 		w.rounds(rp.Sumcheck)
 	}
 	w.elems(o.Final)
-	writeQueries(w, o.FinalQueries)
+	writeOpening(w, &o.FinalOpening)
 
 	return w.n, w.err
 }
@@ -422,7 +481,7 @@ func (proof *Proof) WriteTo(out io.Writer) (int64, error) {
 // ReadFrom decodes a proof, overwriting *proof on success.
 func (proof *Proof) ReadFrom(in io.Reader) (int64, error) {
 	r := &reader{r: in}
-	r.header(magicProof)
+	r.header(magicProof, versionProof)
 
 	p := &piop.Proof{WCommit: make([]byte, len(whir.Digest{}))}
 	r.bytes(p.WCommit)
@@ -463,12 +522,12 @@ func (proof *Proof) ReadFrom(in io.Reader) (int64, error) {
 		var rp whir.RoundProof
 		r.bytes(rp.Root[:])
 		r.elem(&rp.OOD)
-		rp.Queries = readQueries(r)
+		rp.Opening = readOpening(r)
 		rp.Sumcheck = r.rounds()
 		o.Rounds = append(o.Rounds, rp)
 	}
 	o.Final = r.elems(maxFinal)
-	o.FinalQueries = readQueries(r)
+	o.FinalOpening = readOpening(r)
 
 	if r.err != nil {
 		return r.n, errors.Errorf("%w: %v", ErrInvalidProof, r.err)

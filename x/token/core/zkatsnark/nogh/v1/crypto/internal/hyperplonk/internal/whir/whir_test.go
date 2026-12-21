@@ -204,25 +204,28 @@ func cloneProof(p *Proof) *Proof {
 
 		return out
 	}
-	cq := func(qs []Query) []Query {
-		out := make([]Query, len(qs))
-		for i := range qs {
-			for t := range qs[i].Leaves {
-				out[i].Leaves = append(out[i].Leaves, append([]fr.Element(nil), qs[i].Leaves[t]...))
-				out[i].Paths = append(out[i].Paths, append([]Digest(nil), qs[i].Paths[t]...))
-				out[i].Salts = append(out[i].Salts, append([]byte(nil), qs[i].Salts[t]...))
-			}
-		}
-
-		return out
-	}
 	q.Initial = cp(p.Initial)
-	q.FinalQueries = cq(p.FinalQueries)
+	q.FinalOpening = cloneOpening(p.FinalOpening)
 	for _, r := range p.Rounds {
-		q.Rounds = append(q.Rounds, RoundProof{r.Root, r.OOD, cq(r.Queries), cp(r.Sumcheck)})
+		q.Rounds = append(q.Rounds, RoundProof{r.Root, r.OOD, cloneOpening(r.Opening), cp(r.Sumcheck)})
 	}
 
 	return q
+}
+
+func cloneOpening(o Opening) Opening {
+	out := Opening{Queries: make([]Query, len(o.Queries)), Nodes: make([][]Digest, len(o.Nodes))}
+	for i, q := range o.Queries {
+		for t := range q.Leaves {
+			out.Queries[i].Leaves = append(out.Queries[i].Leaves, append([]fr.Element(nil), q.Leaves[t]...))
+			out.Queries[i].Salts = append(out.Queries[i].Salts, append([]byte(nil), q.Salts[t]...))
+		}
+	}
+	for t := range o.Nodes {
+		out.Nodes[t] = append([]Digest(nil), o.Nodes[t]...)
+	}
+
+	return out
 }
 
 // Cheating provers; each sub-test names the check that rejects.
@@ -296,7 +299,7 @@ func TestCheaters(t *testing.T) {
 
 	t.Run("leaf value changed: Merkle", func(t *testing.T) {
 		q := cloneProof(honest)
-		l := q.Rounds[0].Queries[0].Leaves[0]
+		l := q.Rounds[0].Opening.Queries[0].Leaves[0]
 		l[1].Add(&l[1], &one)
 		if err := verify(c.Root, claims, q); !errors.Is(err, ErrMerkle) {
 			t.Fatalf("got %v", err)
@@ -305,8 +308,72 @@ func TestCheaters(t *testing.T) {
 
 	t.Run("final-round leaf value changed: Merkle", func(t *testing.T) {
 		q := cloneProof(honest)
-		l := q.FinalQueries[0].Leaves[0]
+		l := q.FinalOpening.Queries[0].Leaves[0]
 		l[0].Add(&l[0], &one)
+		if err := verify(c.Root, claims, q); !errors.Is(err, ErrMerkle) {
+			t.Fatalf("got %v", err)
+		}
+	})
+
+	// Every multi-proof node is needed and checked: changing, removing,
+	// adding or swapping any of them is rejected.
+	t.Run("multi-proof nodes changed: Merkle", func(t *testing.T) {
+		openings := func(q *Proof) []*Opening {
+			out := []*Opening{&q.FinalOpening}
+			for i := range q.Rounds {
+				out = append(out, &q.Rounds[i].Opening)
+			}
+
+			return out
+		}
+		for o, op := range openings(honest) {
+			nodes := op.Nodes[0]
+			if len(nodes) == 0 {
+				t.Fatalf("opening %d: no nodes, the test does not exercise anything", o)
+			}
+			for i := range nodes {
+				for name, f := range map[string]func(n []Digest) []Digest{
+					"changed": func(n []Digest) []Digest {
+						n[i][i%32] ^= 0x80
+
+						return n
+					},
+					"removed":    func(n []Digest) []Digest { return append(n[:i], n[i+1:]...) },
+					"duplicated": func(n []Digest) []Digest { return append(n[:i+1], n[i:]...) },
+					"swapped with the next": func(n []Digest) []Digest {
+						j := (i + 1) % len(n)
+						n[i], n[j] = n[j], n[i]
+
+						return n
+					},
+				} {
+					if name == "swapped with the next" && nodes[i] == nodes[(i+1)%len(nodes)] {
+						continue
+					}
+					q := cloneProof(honest)
+					op := openings(q)[o]
+					op.Nodes[0] = f(op.Nodes[0])
+					if err := verify(c.Root, claims, q); !errors.Is(err, ErrMerkle) {
+						t.Fatalf("opening %d, node %d %s: got %v", o, i, name, err)
+					}
+				}
+			}
+			q := cloneProof(honest)
+			op := openings(q)[o]
+			op.Nodes[0] = append(op.Nodes[0], Digest{})
+			if err := verify(c.Root, claims, q); !errors.Is(err, ErrMerkle) {
+				t.Fatalf("opening %d, node appended: got %v", o, err)
+			}
+		}
+	})
+
+	t.Run("opened positions in another order: Merkle", func(t *testing.T) {
+		q := cloneProof(honest)
+		qs := q.Rounds[0].Opening.Queries
+		if len(qs) < 2 {
+			t.Fatal("test setup")
+		}
+		qs[0], qs[1] = qs[1], qs[0]
 		if err := verify(c.Root, claims, q); !errors.Is(err, ErrMerkle) {
 			t.Fatalf("got %v", err)
 		}
@@ -380,10 +447,14 @@ func TestCheaters(t *testing.T) {
 			"missing iteration":      func(q *Proof) { q.Rounds = q.Rounds[:len(q.Rounds)-1] },
 			"missing sumcheck round": func(q *Proof) { q.Initial = q.Initial[:len(q.Initial)-1] },
 			"short final polynomial": func(q *Proof) { q.Final = q.Final[:len(q.Final)/2] },
-			"missing query":          func(q *Proof) { q.Rounds[0].Queries = q.Rounds[0].Queries[1:] },
-			"missing final query":    func(q *Proof) { q.FinalQueries = q.FinalQueries[1:] },
-			"short leaf":             func(q *Proof) { q.FinalQueries[0].Leaves[0] = q.FinalQueries[0].Leaves[0][:1] },
-			"missing path":           func(q *Proof) { q.FinalQueries[0].Paths = nil },
+			"missing query":          func(q *Proof) { q.Rounds[0].Opening.Queries = q.Rounds[0].Opening.Queries[1:] },
+			"missing final query":    func(q *Proof) { q.FinalOpening.Queries = q.FinalOpening.Queries[1:] },
+			"repeated final query": func(q *Proof) {
+				q.FinalOpening.Queries = append(q.FinalOpening.Queries, q.FinalOpening.Queries[0])
+			},
+			"short leaf":         func(q *Proof) { q.FinalOpening.Queries[0].Leaves[0] = q.FinalOpening.Queries[0].Leaves[0][:1] },
+			"missing multiproof": func(q *Proof) { q.FinalOpening.Nodes = nil },
+			"extra multiproof":   func(q *Proof) { q.FinalOpening.Nodes = append(q.FinalOpening.Nodes, nil) },
 		} {
 			q := cloneProof(honest)
 			f(q)
@@ -427,28 +498,33 @@ func proofSize(p *Proof) int {
 			n += 32 * len(m)
 		}
 	}
-	queries := func(qs []Query) {
-		for _, q := range qs {
+	queries := func(o Opening) {
+		for _, q := range o.Queries {
 			for t := range q.Leaves {
-				n += 32*(len(q.Leaves[t])+len(q.Paths[t])) + len(q.Salts[t])
+				n += 32*len(q.Leaves[t]) + len(q.Salts[t])
 			}
+		}
+		for _, nodes := range o.Nodes {
+			n += 32 * len(nodes)
 		}
 	}
 	n += 32 * (1 + len(p.MaskValues) + len(p.MaskOOD))
 	rounds(p.Initial)
 	for _, r := range p.Rounds {
 		n += 64
-		queries(r.Queries)
+		queries(r.Opening)
 		rounds(r.Sumcheck)
 	}
 	n += 32 * len(p.Final)
-	queries(p.FinalQueries)
+	queries(p.FinalOpening)
 
 	return n
 }
 
 // expectedSize is the proof size computed from the parameters alone, for an
-// opening of one unsalted commitment to one polynomial with nbForms forms.
+// opening of one unsalted commitment to one polynomial with nbForms forms,
+// with one leaf and one full authentication path per query (no position
+// drawn twice, no node shared): an upper bound on the size with multi-proofs.
 func expectedSize(p Params, nbForms int) int {
 	n := 32 * (1 + (nbForms + 1) + 1) // mask root, mask values, the polynomial at the mask's out-of-domain point
 	for i, r := range p.Rounds {
@@ -475,22 +551,66 @@ func TestProofSize(t *testing.T) {
 			table := randomTable(m)
 			c, _ := Commit(p, table)
 			claims := claimsFor(table, m, 1)
-			proof, err := Open(transcript.New("test"), p, c, claims)
+			tr := &recorder{Transcript: transcript.New("test")}
+			proof, err := Open(tr, p, c, claims)
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, want := proofSize(proof), expectedSize(p, 1)
-			if got != want {
-				t.Fatalf("m=%d %v: size %d, expected from parameters %d", m, regime, got, want)
+			got, bound := proofSize(proof), expectedSize(p, 1)
+			if got > bound {
+				t.Fatalf("m=%d %v: size %d, more than with individual paths %d", m, regime, got, bound)
 			}
-			t.Logf("m=%d %-14v: %d KiB", m, regime, got/1024)
+			if want := bound - multiPathSaving(p, tr.draws); got != want {
+				t.Fatalf("m=%d %v: size %d, expected %d", m, regime, got, want)
+			}
+			t.Logf("m=%d %-14v: %d KiB (%d KiB with individual paths)", m, regime, got/1024, bound/1024)
 		}
 	}
 	for _, regime := range []Regime{UniqueDecoding, Johnson} {
 		for _, m := range []int{16, 18, 20, 22} {
-			t.Logf("predicted m=%d %-14v: %d KiB", m, regime, expectedSize(mustParams(t, m, regime), 1)/1024)
+			t.Logf("predicted m=%d %-14v: at most %d KiB", m, regime, expectedSize(mustParams(t, m, regime), 1)/1024)
 		}
 	}
+}
+
+// multiPathSaving returns, in bytes, how much smaller than expectedSize the
+// proof is for the drawn query positions (challenges, in drawing order): the
+// leaves and salts of repeated positions are sent once, and the individual
+// paths are replaced by multi-proofs, counted here by expectedMultiPath.
+func multiPathSaving(p Params, draws []fr.Element) int {
+	n := 0
+	for i, r := range p.Rounds {
+		idx := make([]int, r.Queries)
+		for j := range idx {
+			idx[j] = int(draws[j].Bits()[0] & uint64(r.Leaves()-1)) //nolint:gosec // r.Leaves() ≥ 1, a power of two
+		}
+		draws = draws[r.Queries:]
+		pos := distinct(idx)
+		trees, salts := 1, 0
+		if i == 0 {
+			trees, salts = 2, 1 // the commitment and the salted mask
+		}
+		depth := r.LogDomain - r.Fold
+		n += (r.Queries - len(pos)) * (trees*32<<r.Fold + salts*SaltSize)
+		n += trees * 32 * (r.Queries*depth - len(expectedMultiPath(depth, pos)))
+	}
+
+	return n
+}
+
+// recorder records the query challenges.
+type recorder struct {
+	*transcript.Transcript
+	draws []fr.Element
+}
+
+func (r *recorder) Challenge(label string) fr.Element {
+	c := r.Transcript.Challenge(label)
+	if label == "whir/query" {
+		r.draws = append(r.draws, c)
+	}
+
+	return c
 }
 
 // The batching and combination challenges must depend on the commitments, the
@@ -542,7 +662,7 @@ func TestLeafSizeIsChecked(t *testing.T) {
 		bad[i] = randomPoint(2)
 	}
 	tree := newMerkleTree(bad, nil)
-	q := []Query{{Leaves: [][]fr.Element{bad[5]}, Paths: [][]Digest{tree.path(5)}, Salts: [][]byte{nil}}}
+	q := Opening{Queries: []Query{{Leaves: [][]fr.Element{bad[5]}, Salts: [][]byte{nil}}}, Nodes: [][]Digest{tree.multiPath([]int{5})}}
 	_, _, err := checkQueries(single(tree.root()), r, []int{5}, q, randomPoint(2))
 	if !errors.Is(err, ErrProofShape) {
 		t.Fatalf("got %v", err)
@@ -552,9 +672,46 @@ func TestLeafSizeIsChecked(t *testing.T) {
 		bad[i] = randomPoint(8)
 	}
 	tree = newMerkleTree(bad, nil)
-	q = []Query{{Leaves: [][]fr.Element{bad[5]}, Paths: [][]Digest{tree.path(5)}, Salts: [][]byte{nil}}}
+	q = Opening{Queries: []Query{{Leaves: [][]fr.Element{bad[5]}, Salts: [][]byte{nil}}}, Nodes: [][]Digest{tree.multiPath([]int{5})}}
 	if _, _, err := checkQueries(single(tree.root()), r, []int{5}, q, randomPoint(2)); !errors.Is(err, ErrProofShape) {
 		t.Fatalf("overlong leaf: got %v", err)
+	}
+}
+
+// A position drawn several times is opened once, and every draw of it gets
+// the folded value of that one leaf. Sending it twice, or leaving a drawn
+// position out, is a malformed proof.
+func TestRepeatedPositions(t *testing.T) {
+	r := Round{NumVars: 4, LogDomain: 7, Fold: 2, Queries: 4}
+	ls := leaves(encode(randomTable(4), r.LogDomain), r.Fold)
+	tree := newMerkleTree(ls, nil)
+	open := func(pos ...int) Opening {
+		o := Opening{Nodes: [][]Digest{tree.multiPath(pos)}}
+		for _, p := range pos {
+			o.Queries = append(o.Queries, Query{Leaves: [][]fr.Element{ls[p]}, Salts: [][]byte{nil}})
+		}
+
+		return o
+	}
+	alphas := randomPoint(r.Fold)
+	idx := []int{9, 3, 9, 4}
+	vals, ys, err := checkQueries(single(tree.root()), r, idx, open(3, 4, 9), alphas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for j, ix := range idx {
+		want := foldLeaf(ls[ix], alphas, r.LogDomain, ix)
+		y := domainElement(r.LogDomain-r.Fold, ix)
+		if !vals[j].Equal(&want) || !ys[j].Equal(&y) {
+			t.Fatalf("draw %d: wrong value or point", j)
+		}
+	}
+	twice := open(3, 4, 9)
+	twice.Queries = append(twice.Queries, twice.Queries[2])
+	for name, o := range map[string]Opening{"repeated position sent twice": twice, "drawn position left out": open(3, 9)} {
+		if _, _, err := checkQueries(single(tree.root()), r, idx, o, alphas); !errors.Is(err, ErrProofShape) {
+			t.Fatalf("%s: got %v", name, err)
+		}
 	}
 }
 
@@ -648,7 +805,7 @@ func TestBatchCheaters(t *testing.T) {
 
 	t.Run("leaf of the second commitment changed: Merkle", func(t *testing.T) {
 		q := cloneProof(honest)
-		l := q.Rounds[0].Queries[0].Leaves[1]
+		l := q.Rounds[0].Opening.Queries[0].Leaves[1]
 		l[0].Add(&l[0], &one)
 		if err := verify(roots, nb, values, q); !errors.Is(err, ErrMerkle) {
 			t.Fatalf("got %v", err)
@@ -657,7 +814,7 @@ func TestBatchCheaters(t *testing.T) {
 
 	t.Run("opening of one commitment missing", func(t *testing.T) {
 		q := cloneProof(honest)
-		q.Rounds[0].Queries[0].Leaves = q.Rounds[0].Queries[0].Leaves[:1]
+		q.Rounds[0].Opening.Queries[0].Leaves = q.Rounds[0].Opening.Queries[0].Leaves[:1]
 		if err := verify(roots, nb, values, q); !errors.Is(err, ErrProofShape) {
 			t.Fatalf("got %v", err)
 		}
@@ -782,14 +939,22 @@ func TestSaltedLeaves(t *testing.T) {
 	// the encoding is strict: a salt of the wrong length is a malformed
 	// proof, before any hash is computed
 	q := cloneProof(proof)
-	qs := q.FinalQueries
+	op := &q.FinalOpening
 	if len(q.Rounds) > 0 {
-		qs = q.Rounds[0].Queries
+		op = &q.Rounds[0].Opening
 	}
-	qs[0].Salts[0] = qs[0].Salts[0][:SaltSize-1]
+	saved := op.Queries[0].Salts[0]
+	op.Queries[0].Salts[0] = saved[:SaltSize-1]
 	err = VerifyBatch(transcript.New("test"), p, []Digest{c1.Root}, []int{1}, []bool{true}, Points(points), [][]fr.Element{values}, q)
 	if !errors.Is(err, ErrProofShape) {
 		t.Fatalf("short salt: got %v", err)
+	}
+	// a changed salt changes the leaf hash: the multi-proof no longer matches
+	op.Queries[0].Salts[0] = append([]byte(nil), saved...)
+	op.Queries[0].Salts[0][SaltSize-1] ^= 1
+	err = VerifyBatch(transcript.New("test"), p, []Digest{c1.Root}, []int{1}, []bool{true}, Points(points), [][]fr.Element{values}, q)
+	if !errors.Is(err, ErrMerkle) {
+		t.Fatalf("changed salt: got %v", err)
 	}
 }
 

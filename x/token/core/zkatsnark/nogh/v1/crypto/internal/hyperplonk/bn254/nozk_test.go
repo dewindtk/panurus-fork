@@ -103,7 +103,8 @@ func TestNoZKTamperedProofs(t *testing.T) {
 		"mask root added":        func(p *Proof) { p.Opening.MaskRoot[0] = 1 },
 		"opening final":          func(p *Proof) { p.Opening.Final[0].Add(&p.Opening.Final[0], &one) },
 		"opening sumcheck":       func(p *Proof) { p.Opening.Initial[0][2].Add(&p.Opening.Initial[0][2], &one) },
-		"opening leaf of tree 1": func(p *Proof) { l := p.Opening.Rounds[0].Queries[0].Leaves[1]; l[0].Add(&l[0], &one) },
+		"opening leaf of tree 1": func(p *Proof) { l := p.Opening.Rounds[0].Opening.Queries[0].Leaves[1]; l[0].Add(&l[0], &one) },
+		"opening node of tree 1": func(p *Proof) { p.Opening.Rounds[0].Opening.Nodes[1][0][0] ^= 1 },
 		"value":                  func(p *Proof) { p.Values[3][0].Add(&p.Values[3][0], &one) },
 	}
 	for name, tamper := range cases {

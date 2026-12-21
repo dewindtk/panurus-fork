@@ -46,11 +46,14 @@ func proofSize(p *Proof) int {
 	}
 	o := p.Opening
 	n += 32 * (1 + len(o.MaskValues) + len(o.MaskOOD))
-	queries := func(qs []whir.Query) {
-		for _, q := range qs {
+	queries := func(o whir.Opening) {
+		for _, q := range o.Queries {
 			for t := range q.Leaves {
-				n += 32*(len(q.Leaves[t])+len(q.Paths[t])) + len(q.Salts[t])
+				n += 32*len(q.Leaves[t]) + len(q.Salts[t])
 			}
+		}
+		for _, nodes := range o.Nodes {
+			n += 32 * len(nodes)
 		}
 	}
 	for _, r := range o.Initial {
@@ -58,13 +61,13 @@ func proofSize(p *Proof) int {
 	}
 	for _, r := range o.Rounds {
 		n += 64
-		queries(r.Queries)
+		queries(r.Opening)
 		for _, m := range r.Sumcheck {
 			n += 32 * len(m)
 		}
 	}
 	n += 32 * len(o.Final)
-	queries(o.FinalQueries)
+	queries(o.FinalOpening)
 
 	return n
 }
@@ -320,12 +323,42 @@ func TestTamperedProofs(t *testing.T) {
 		"opening out-of-domain":     func(p *Proof) { p.Opening.Rounds[0].OOD.Add(&p.Opening.Rounds[0].OOD, &one) },
 		"opening root":              func(p *Proof) { p.Opening.Rounds[0].Root[0] ^= 1 },
 	}
-	// every opened leaf of the first oracle, in each of the three trees
-	for tree := range 2 {
-		cases["leaf of tree "+string(rune('0'+tree))] = func(p *Proof) {
-			l := p.Opening.Rounds[0].Queries[0].Leaves[tree]
+	// an opened leaf, a salt and a multi-proof node of the first oracle, in
+	// each of the three trees (the setup tree has no salts)
+	for tree := range 3 {
+		name := " of tree " + string(rune('0'+tree))
+		cases["leaf"+name] = func(p *Proof) {
+			l := p.Opening.Rounds[0].Opening.Queries[0].Leaves[tree]
 			l[0].Add(&l[0], &one)
 		}
+		cases["last multi-proof node"+name] = func(p *Proof) {
+			nodes := p.Opening.Rounds[0].Opening.Nodes[tree]
+			nodes[len(nodes)-1][31] ^= 1
+		}
+		cases["multi-proof node removed"+name] = func(p *Proof) {
+			o := &p.Opening.Rounds[0].Opening
+			o.Nodes[tree] = o.Nodes[tree][1:]
+		}
+		cases["multi-proof node added"+name] = func(p *Proof) {
+			o := &p.Opening.Rounds[0].Opening
+			o.Nodes[tree] = append(o.Nodes[tree], o.Nodes[tree][0])
+		}
+		if tree > 0 {
+			cases["salt"+name] = func(p *Proof) { p.Opening.Rounds[0].Opening.Queries[1].Salts[tree][0] ^= 1 }
+		}
+	}
+	cases["final multi-proof node"] = func(p *Proof) { p.Opening.FinalOpening.Nodes[0][0][0] ^= 1 }
+	cases["final multi-proof nodes swapped"] = func(p *Proof) {
+		nodes := p.Opening.FinalOpening.Nodes[0]
+		nodes[0], nodes[1] = nodes[1], nodes[0]
+	}
+	cases["opened positions swapped"] = func(p *Proof) {
+		qs := p.Opening.Rounds[0].Opening.Queries
+		qs[0], qs[1] = qs[1], qs[0]
+	}
+	cases["opened position repeated"] = func(p *Proof) {
+		o := &p.Opening.Rounds[0].Opening
+		o.Queries = append(o.Queries, o.Queries[0])
 	}
 	// every value of the evaluation table
 	ref := fresh()
@@ -575,7 +608,7 @@ func TestRotateAndSalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range proof.Opening.Rounds[0].Queries {
+	for _, q := range proof.Opening.Rounds[0].Opening.Queries {
 		if len(q.Salts) != 3 || len(q.Salts[0]) != 0 || len(q.Salts[1]) != whir.SaltSize || len(q.Salts[2]) != whir.SaltSize {
 			t.Fatal("salts: want none for the setup tree, one each for W and the mask")
 		}
