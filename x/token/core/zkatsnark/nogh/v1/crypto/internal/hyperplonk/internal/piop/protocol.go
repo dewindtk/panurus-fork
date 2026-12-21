@@ -230,6 +230,8 @@ type proverSide struct {
 	z           []fr.Element // point of the current layer claim
 	vals        [6]fr.Element
 	mult        [3][]fr.Element // factor values of the products: l, r, l·r
+	tau         []fr.Element    // point of the eq factor of the current sumcheck
+	claim       fr.Element      // true value of the current sumcheck's sum
 
 	cheat cheat // tests only
 }
@@ -258,7 +260,7 @@ const (
 
 func (p *proverSide) sumcheck(tr sumcheck.Challenger, tape *cbip.Tape, _ phase, k int, rounds *[][]fr.Element) ([]fr.Element, error) {
 	var r []fr.Element
-	*rounds, r = cbip.ProveRounds(tr, tape, p.tables, p.g, k)
+	*rounds, r = cbip.ProveRoundsEq(tr, tape, p.tables, p.g, p.tau, p.claim, k)
 
 	return r, tape.Err()
 }
@@ -299,17 +301,17 @@ func (p *proverSide) reveal(id msg, slot *fr.Element) {
 func (p *proverSide) step(_ sumcheck.Challenger, _ *cbip.Tape, id event, x fr.Element) error {
 	switch id {
 	case evGateStart:
-		// run stored τ in p.point before this event
+		// run stored τ in p.point before this event; the sum is 0 for an
+		// honest prover and the eq(τ, ·) factor stays out of the tables
 		n := 1 << p.idx.NumVars
-		eq := make(polynomial.MultiLin, n)
-		eq[0].SetOne()
-		eq.Eq(p.point)
 		w := p.w
 		p.tables = []polynomial.MultiLin{
 			p.idx.QL.Clone(), p.idx.QR.Clone(), p.idx.QM.Clone(), p.idx.QO.Clone(), p.idx.QC.Clone(),
-			p.pi.Clone(), w[:n].Clone(), w[n : 2*n].Clone(), w[2*n : 3*n].Clone(), eq,
+			p.pi.Clone(), w[:n].Clone(), w[n : 2*n].Clone(), w[2*n : 3*n].Clone(),
 		}
-		p.g = gateTimesEq
+		p.g = gate
+		p.tau = append([]fr.Element(nil), p.point...)
+		p.claim.SetZero()
 	case evWiringStart:
 		p.beta, p.gamma = p.point[0], p.point[1]
 		num := make(polynomial.MultiLin, len(p.w))
@@ -330,16 +332,21 @@ func (p *proverSide) step(_ sumcheck.Challenger, _ *cbip.Tape, id event, x fr.El
 		p.trees = [2][]polynomial.MultiLin{grandprod.Tree(num), grandprod.Tree(den)}
 		p.layer, p.z = 0, nil
 	case evLayerStart:
+		// the sum is V₁(z) + λ·V₂(z) of layer i, from the honest values
+		// of the trees: the roots, then V(r, t) = Line(V(r, 0), V(r, 1), t)
 		i := p.layer
-		eq := make(polynomial.MultiLin, 1<<i)
-		eq[0].SetOne()
-		if i > 0 {
-			eq.Eq(p.z)
-		}
 		l1, r1 := grandprod.Halves(p.trees[0][i+1])
 		l2, r2 := grandprod.Halves(p.trees[1][i+1])
-		p.tables = []polynomial.MultiLin{eq, l1, r1, l2, r2}
-		p.g = grandprod.Gate(x)
+		p.tables = []polynomial.MultiLin{l1, r1, l2, r2}
+		p.g = grandprod.Products(x)
+		p.tau = p.z
+		c1, c2 := p.trees[0][0][0], p.trees[1][0][0]
+		if i > 0 {
+			t := p.z[len(p.z)-1]
+			c1 = grandprod.Line(p.vals[0], p.vals[1], t)
+			c2 = grandprod.Line(p.vals[2], p.vals[3], t)
+		}
+		p.claim.Mul(&x, &c2).Add(&p.claim, &c1)
 	case evLayerValues:
 	case evLayerEnd:
 		p.z = append(append([]fr.Element(nil), p.point...), x)
@@ -352,7 +359,7 @@ func (p *proverSide) step(_ sumcheck.Challenger, _ *cbip.Tape, id event, x fr.El
 // layerValues is called right after a layer's sumcheck: the folded tables
 // then hold V(r,0), V(r,1) for both trees.
 func (p *proverSide) layerValues() {
-	l1, r1, l2, r2 := p.tables[1][0], p.tables[2][0], p.tables[3][0], p.tables[4][0]
+	l1, r1, l2, r2 := p.tables[0][0], p.tables[1][0], p.tables[2][0], p.tables[3][0]
 	var p1, p2 fr.Element
 	p1.Mul(&l1, &r1)
 	p2.Mul(&l2, &r2)

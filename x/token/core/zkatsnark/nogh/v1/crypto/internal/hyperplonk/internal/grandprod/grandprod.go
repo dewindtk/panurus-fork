@@ -110,6 +110,22 @@ func Gate(lambda fr.Element) sumcheck.Gate {
 	}
 }
 
+// Products is L₁·R₁ + λ·L₂·R₂ on the values [L₁, R₁, L₂, R₂]: Gate without
+// its eq factor, for provers that keep eq out of the tables.
+func Products(lambda fr.Element) sumcheck.Gate {
+	return sumcheck.Gate{
+		Degree: 2,
+		Eval: func(v []fr.Element) fr.Element {
+			var a, b fr.Element
+			a.Mul(&v[0], &v[1])
+			b.Mul(&v[2], &v[3]).Mul(&b, &lambda)
+			a.Add(&a, &b)
+
+			return a
+		},
+	}
+}
+
 // Line returns (1 − t)·a + t·b.
 func Line(a, b, t fr.Element) fr.Element {
 	b.Sub(&b, &a).Mul(&b, &t).Add(&b, &a)

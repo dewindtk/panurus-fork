@@ -295,21 +295,65 @@ func lagrange(first, count int, x fr.Element) []fr.Element {
 	return sumcheck.Lagrange(first, count, x)
 }
 
-// ProveRounds is sumcheck.ProveRounds with masked messages: in each round the
-// values s(1), …, s(d) are sent masked; s(0) is not sent, the verifier
-// derives it from the running claim. The tables are folded in place.
-func ProveRounds(tr sumcheck.Challenger, tape *Tape, tables []polynomial.MultiLin, g sumcheck.Gate, k int) ([][]fr.Element, []fr.Element) {
+// ProveRoundsEq is ProveRounds for the summand eq(tau, x)·g(T(x)), with the
+// eq factor kept out of the tables (sumcheck/gruen.go): tables hold T only,
+// g has degree d, and claim is the true value of the sum. The masked
+// messages are those ProveRounds sends for the same summand with an eq table,
+// so the verifier is unchanged. len(tau) = k and the tables have 2^k entries.
+func ProveRoundsEq(tr sumcheck.Challenger, tape *Tape, tables []polynomial.MultiLin, g sumcheck.Gate, tau []fr.Element, claim fr.Element, k int) ([][]fr.Element, []fr.Element) {
+	d := g.Degree
 	rounds := make([][]fr.Element, k)
 	point := make([]fr.Element, k)
+	// 1 − τ_i, inverted together; a zero inverse means τ_i = 1 and t_i(0)
+	// is then computed directly
+	oneMinus := make([]fr.Element, k)
+	var one fr.Element
+	one.SetOne()
 	for i := range k {
-		evals := sumcheck.RoundEvals(tables, g)
-		masked := make([]fr.Element, g.Degree)
-		for j := 1; j <= g.Degree; j++ {
-			masked[j-1] = tape.Mask(evals[j])
+		oneMinus[i].Sub(&one, &tau[i])
+	}
+	inv := fr.BatchInvert(oneMinus)
+	var dPlusOne fr.Element
+	dPlusOne.SetUint64(uint64(d + 1))    //nolint:gosec // d ≥ 0 is a gate degree
+	lAtTop := lagrange(0, d+1, dPlusOne) // t(d+1) from t(0), …, t(d)
+	scale := one                         // E_i
+	u := claim                           // t_{i−1}(r_{i−1}) = claim_i / E_i
+	var l, tmp fr.Element
+	for i := range k {
+		eqRem := sumcheck.EqTable(tau[i+1:])
+		t := make([]fr.Element, d+2)
+		if inv[i].IsZero() {
+			copy(t, sumcheck.FactoredEvals(tables, g, eqRem, 0))
+		} else {
+			copy(t[1:], sumcheck.FactoredEvals(tables, g, eqRem, 1))
+			// u = (1 − τ_i)·t(0) + τ_i·t(1)
+			tmp.Mul(&tau[i], &t[1])
+			t[0].Sub(&u, &tmp).Mul(&t[0], &inv[i])
+		}
+		for j := range d + 1 {
+			tmp.Mul(&lAtTop[j], &t[j])
+			t[d+1].Add(&t[d+1], &tmp)
+		}
+		masked := make([]fr.Element, d+1)
+		for j := 1; j <= d+1; j++ {
+			// s(j) = E_i · l_i(j) · t(j), l_i(j) = (1 − τ_i) + j·(2τ_i − 1)
+			tmp.SetUint64(uint64(j))
+			l.Double(&tau[i]).Sub(&l, &one).Mul(&l, &tmp).Add(&l, &oneMinus[i])
+			l.Mul(&l, &scale).Mul(&l, &t[j])
+			masked[j-1] = tape.Mask(l)
 		}
 		rounds[i] = masked
 		tr.AppendElements("cbip/round", masked...)
 		point[i] = tr.Challenge("cbip/r")
+		// u ← t(r_i); E ← E·eq(τ_i, r_i)
+		lr := lagrange(0, d+1, point[i])
+		u.SetZero()
+		for j := range d + 1 {
+			tmp.Mul(&lr[j], &t[j])
+			u.Add(&u, &tmp)
+		}
+		l.Mul(&tau[i], &point[i]).Double(&l).Sub(&l, &tau[i]).Sub(&l, &point[i]).Add(&l, &one)
+		scale.Mul(&scale, &l)
 		for j := range tables {
 			tables[j].Fold(point[i])
 		}
